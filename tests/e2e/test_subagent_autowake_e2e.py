@@ -33,9 +33,11 @@ import uuid
 import httpx
 import pytest
 
+from tests._helpers.polling import poll_until
 from tests.e2e.conftest import (
     configure_mock_llm,
     create_runner_bound_session,
+    get_mock_requests,
     poll_session_until_terminal,
     register_inline_agent,
     reset_mock_llm,
@@ -256,6 +258,70 @@ def test_subagent_completion_auto_wakes_idle_parent(
     )
     assert marker_seen, (
         f"Researcher marker {_RESEARCHER_MARKER!r} never surfaced in session {session_id}."
+    )
+
+
+def test_stopped_parent_stays_stopped_until_its_next_message(
+    http_client: httpx.Client,
+    live_runner_id: str,
+    autowake_test_agent: tuple[str, str, str],
+    mock_llm_server_url: str,
+) -> None:
+    """A child that ends after its parent was stopped must not start the parent again."""
+    parent_name, parent_model, researcher_model = autowake_test_agent
+    reset_mock_llm(mock_llm_server_url)
+    configure_mock_llm(
+        mock_llm_server_url,
+        [
+            {"tool_calls": [_sys_session_send_tool_call("researcher", "auth", "Research auth")]},
+            {"text": "Dispatched researcher, waiting for result."},
+            {"text": "PARENT_RAN_AGAIN"},
+            {"text": "PARENT_RAN_TWICE"},
+        ],
+        key=parent_model,
+    )
+    configure_mock_llm(
+        mock_llm_server_url,
+        [{"text": _RESEARCHER_MARKER, "block": True}],
+        key=researcher_model,
+    )
+    session_id = create_runner_bound_session(
+        http_client, agent_name=parent_name, runner_id=live_runner_id
+    )
+
+    def parent_model_calls() -> int:
+        requests = get_mock_requests(mock_llm_server_url)
+        return sum(request.get("model") == parent_model for request in requests)
+
+    def child_is_working() -> bool:
+        held = httpx.get(f"{mock_llm_server_url}/gate/pending", timeout=5.0).json()["pending"]
+        return bool(held) and parent_model_calls() == 2
+
+    def child_has_ended() -> bool:
+        children = http_client.get(f"/v1/sessions/{session_id}/child_sessions").json()["data"]
+        return bool(children) and not children[0]["busy"]
+
+    send_user_message_to_session(
+        http_client, session_id=session_id, content="Dispatch the researcher sub-agent."
+    )
+    poll_until(child_is_working, timeout_s=60)
+
+    http_client.post(
+        f"/v1/sessions/{session_id}/events", json={"type": "stop_session"}
+    ).raise_for_status()
+    httpx.post(f"{mock_llm_server_url}/gate/release", timeout=5.0)
+    poll_until(child_has_ended, timeout_s=30)
+
+    def parent_was_woken() -> bool:
+        return parent_model_calls() > 2 or _count_wake_notices(http_client, session_id) > 0
+
+    # Wakes are posted within a second of the child ending.
+    with pytest.raises(AssertionError, match="condition not met"):
+        poll_until(parent_was_woken, timeout_s=5)
+
+    send_user_message_to_session(http_client, session_id=session_id, content="Carry on.")
+    poll_until(
+        lambda: "PARENT_RAN_AGAIN" in _session_items_blob(http_client, session_id), timeout_s=60
     )
 
 

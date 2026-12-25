@@ -2080,6 +2080,9 @@ def test_overview_lists_kiro_row(isolated_config, monkeypatch) -> None:
     monkeypatch.setattr(
         "omnigent.onboarding.harness_install.harness_cli_installed", lambda family: False
     )
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.harness_cli_binary", lambda _key: None
+    )
     options, selectable, descriptions, _, _max_visible = _capture_setup_overview(monkeypatch)
     names = _overview_row_names(options, selectable)
     kiro = names.index("Kiro")

@@ -96,8 +96,17 @@ async def test_headless_recovers_final_text_when_completion_event_is_missed(
     assert result == (final_text if item_status == "completed" else None)
 
 
-async def test_headless_raises_when_turn_fails_after_streaming_text() -> None:
-    """A ``response.failed`` turn exits non-zero even if it streamed text first.
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("failed", "inner executor error: Claude SDK provider authentication failed (status=401)"),
+        ("cancelled", "turn was stopped before finishing"),
+    ],
+)
+async def test_headless_raises_when_turn_ends_early_after_streaming_text(
+    status: str, expected: str
+) -> None:
+    """A ``response.failed`` or stopped turn exits non-zero even if it streamed text first.
 
     The Claude CLI reports a failing ``apiKeyHelper`` as assistant text and then
     fails the turn. If this regresses, ``omnigent run -p`` prints that error text
@@ -137,12 +146,16 @@ async def test_headless_raises_when_turn_fails_after_streaming_text() -> None:
                 {"type": "session.heartbeat", "conversation_id": session_id},
                 {"type": "response.output_text.delta", "delta": cli_text},
                 {
-                    "type": "response.failed",
+                    "type": f"response.{status}",
                     "source": "harness",
                     "response": {
                         "id": "resp_failed",
-                        "status": "failed",
-                        "error": {"code": "RuntimeError", "message": failure},
+                        "model": "test-model",
+                        "created_at": 1,
+                        "status": status,
+                        "error": {"code": "RuntimeError", "message": failure}
+                        if status == "failed"
+                        else None,
                     },
                 },
             ]
@@ -164,8 +177,8 @@ async def test_headless_raises_when_turn_fails_after_streaming_text() -> None:
                 runner_id="runner_test",
             )
 
-    assert str(excinfo.value) == failure
-    assert excinfo.value.code == "RuntimeError"
+    assert str(excinfo.value) == expected
+    assert excinfo.value.code == ("RuntimeError" if status == "failed" else None)
     # The runner ran the turn, so the stale-host `omnigent stop` hint would mislead.
     assert suppresses_recovery_hint(excinfo.value)
 

@@ -13,11 +13,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import click
 import yaml
-from filelock import FileLock, Timeout
+from filelock import Timeout
 
 from omnigent.cli_auth import open_server_client
 from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
-from omnigent.config import global_config_path, load_global_config
+from omnigent.config import config_write_lock, global_config_path, load_global_config
 from omnigent.configuration_profile import (
     ConfigurationSave,
     ConfigurationSnapshot,
@@ -194,7 +194,7 @@ def _import_snapshot(
         raise ValueError("No configuration saved yet. Save from your existing machine first.")
     config_path = global_config_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(config_path) + ".import.lock", timeout=5):
+    with config_write_lock(config_path):
         if any(_read(path) != original for path, original in originals.items()):
             raise ValueError(
                 "Local configuration changed during preview; import again to review it"

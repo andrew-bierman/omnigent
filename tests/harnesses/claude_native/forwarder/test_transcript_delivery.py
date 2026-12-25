@@ -9,11 +9,16 @@ from pathlib import Path
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import (
+    ClaudeMessageDelta,
+    ClaudeTranscriptItem,
     record_hook_event,
 )
 from omnigent.harnesses.claude_native.forwarder import (
+    _delta_event,
+    _external_conversation_item_event,
     forward_claude_transcript_to_session,
 )
+from omnigent.session_event_batch import encode_session_event_batch
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_item_request,
     _get_recorded_request,
@@ -263,3 +268,86 @@ async def test_forwarder_posts_web_injected_terminal_transcript_items(tmp_path: 
         "agent": "claude-native-ui",
         "content": [{"type": "output_text", "text": "owned by executor"}],
     }
+
+
+@pytest.mark.asyncio
+async def test_forwarder_delivers_past_a_tool_result_cut_inside_an_emoji(tmp_path: Path) -> None:
+    """Half of a surrogate pair can't be sent as UTF-8; it must not block later items."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    records = [
+        {
+            "type": "user",
+            "uuid": "tool-result-1",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "cut \ud83d"}
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "assistant-1",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "final answer \U0001f600"}],
+            },
+        },
+    ]
+    transcript_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        posted = [
+            (await _get_recorded_item_request(server))["body"]["data"]["item_data"]
+            for _index in range(2)
+        ]
+    finally:
+        task.cancel()
+        # The unsent item must not have ended the forwarder with its own error.
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert posted[0] == {"call_id": "toolu_1", "output": "cut \ufffd"}
+    assert posted[1]["content"] == [{"type": "output_text", "text": "final answer \U0001f600"}]
+
+
+def test_batched_events_replace_text_cut_inside_an_emoji() -> None:
+    item = ClaudeTranscriptItem(
+        source_id="source-1",
+        item_type="function_call_output",
+        data={"call_id": "toolu_1", "output": "cut \ud83d"},
+        response_id="resp_1",
+    )
+    delta = ClaudeMessageDelta(message_id="m1", index=0, final=False, delta="cut \ud83d")
+
+    events = json.loads(
+        encode_session_event_batch([_external_conversation_item_event(item), _delta_event(delta)])
+    )
+
+    assert events[0]["data"]["item_data"]["output"] == "cut \ufffd"
+    assert events[1]["data"]["delta"] == "cut \ufffd"

@@ -3102,6 +3102,15 @@ async def _execute_subagent_tool(
                 "it, or sys_session_close it first to spawn a fresh "
                 "session on the requested model."
             )
+        if harness_override is not None:
+            return (
+                f"Error: sys_session_send 'harness' applies only when a "
+                f"sub-agent session is first created; {sub_agent_name!r} "
+                f"title {session_name!r} already exists as "
+                f"{child_session_id}. Re-send without 'harness' to continue "
+                "it, or sys_session_close it first to spawn a fresh "
+                "session on the requested harness."
+            )
         if file_ids:
             return (
                 f"Error: sys_session_send 'file_ids' applies only when a "

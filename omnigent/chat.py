@@ -15,13 +15,15 @@ import math
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -2041,6 +2043,28 @@ async def _prepare_chat_session_via_daemon(
     return _DaemonChatSession(session_id=session_id, runner_id=runner_id)
 
 
+@contextlib.contextmanager
+def _sigterm_exits_cleanly(enabled: bool) -> Iterator[None]:
+    """Turn SIGTERM into ``SystemExit`` so ``finally`` blocks run, as Ctrl-C does.
+
+    :param enabled: Whether to handle the signal; always off outside the main thread.
+    """
+    if not enabled or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _exit(signum: int, _frame: object) -> None:
+        # A second signal while the session is being stopped ends the process.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, _exit)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _stop_headless_session(*, base_url: str, session_id: str) -> None:
     """Stop a finished one-shot session's daemon-owned runner, best-effort.
 
@@ -2193,24 +2217,25 @@ def _chat_via_daemon(
             # off so ``_chat_with_server`` clears the spinner the instant before
             # the REPL paints (or before it redirects to a native wrapper).
             try:
-                _chat_with_server(
-                    base_url,
-                    tool_handler,
-                    initial_message=initial_message,
-                    resume_conversation_id=prepared.session_id,
-                    fork_session_id=None,
-                    agent_name=agent_name,
-                    runner_id=prepared.runner_id,
-                    runner_recover=None,
-                    log=log,
-                    agent_yaml=spec_path,
-                    session_bundle=bundle_bytes,
-                    debug_events=debug_events,
-                    resume_parts=resume_parts,
-                    skills=all_skills or None,
-                    auto_open_conversation=auto_open_conversation,
-                    progress=progress,
-                )
+                with _sigterm_exits_cleanly(initial_message is not None):
+                    _chat_with_server(
+                        base_url,
+                        tool_handler,
+                        initial_message=initial_message,
+                        resume_conversation_id=prepared.session_id,
+                        fork_session_id=None,
+                        agent_name=agent_name,
+                        runner_id=prepared.runner_id,
+                        runner_recover=None,
+                        log=log,
+                        agent_yaml=spec_path,
+                        session_bundle=bundle_bytes,
+                        debug_events=debug_events,
+                        resume_parts=resume_parts,
+                        skills=all_skills or None,
+                        auto_open_conversation=auto_open_conversation,
+                        progress=progress,
+                    )
             finally:
                 # One-shot only: an interactive REPL session stays online for
                 # the next turn, so it must not be torn down here.
@@ -2843,11 +2868,12 @@ async def _run_bound_turn(
     turn_failures: list[ClientOmnigentError] = []
 
     def _note_failed_turn(ctx: ResponseEndCtx) -> None:
-        if ctx.status != "failed":
+        if ctx.status not in ("failed", "cancelled"):
             return
         error = ctx.response.error
+        fallback = "turn failed" if ctx.status == "failed" else "turn was stopped before finishing"
         failure = ClientOmnigentError(
-            error.message if error is not None and error.message else "turn failed",
+            error.message if error is not None and error.message else fallback,
             code=error.code if error is not None else None,
         )
         # The runner ran the turn, so `omnigent stop` cannot fix this failure.

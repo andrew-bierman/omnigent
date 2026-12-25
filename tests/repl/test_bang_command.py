@@ -9,12 +9,15 @@ capping, and timeout.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import pathlib
+import shlex
 
 import pytest
 from prompt_toolkit.document import Document
 
+from omnigent.inner._proc import process_alive
 from omnigent.repl import _repl
 from omnigent.repl._repl import (
     _BANG_INPUT_STYLE,
@@ -26,6 +29,8 @@ from omnigent.repl._repl import (
     _run_bang_command,
     _write_bang_overflow,
 )
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 
 
 class _FakeHost:
@@ -126,6 +131,50 @@ async def test_run_timeout_kills_and_reports(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(_repl, "_BANG_TIMEOUT_S", 0.2)
     block = await _run_bang_command("sleep 5", _FakeHost(), _FakeFmt())
     assert "timed out" in block
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("command", ["sleep 30; echo done", "sleep 30 & echo started"])
+async def test_run_timeout_ends_commands_whose_children_hold_the_output(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setattr(_repl, "_BANG_TIMEOUT_S", 0.5)
+    block = await asyncio.wait_for(
+        _run_bang_command(command, _FakeHost(), _FakeFmt()), timeout=budget(10.0)
+    )
+    assert "timed out" in block
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("ending", ["timeout", "cancel"])
+async def test_run_stops_child_processes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, ending: str
+) -> None:
+    """A timeout and Esc (task cancellation) both stop the work, not only its shell."""
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setattr(_repl, "_BANG_TIMEOUT_S", 3.0 if ending == "timeout" else 60.0)
+    run = asyncio.create_task(
+        _run_bang_command(
+            f"sleep 60 & echo $! > {shlex.quote(str(pid_file))}; wait", _FakeHost(), _FakeFmt()
+        )
+    )
+
+    def child_started() -> bool:
+        return pid_file.exists() and bool(pid_file.read_text().strip())
+
+    await poll_until_async(child_started, timeout_s=budget(3.0))
+    child_pid = int(pid_file.read_text())
+    if ending == "cancel":
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        assert "timed out" in await run
+
+    def child_gone() -> bool:
+        return not process_alive(child_pid)
+
+    await poll_until_async(child_gone, timeout_s=budget(5.0))
 
 
 @pytest.mark.posix_only

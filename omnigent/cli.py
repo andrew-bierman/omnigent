@@ -76,7 +76,10 @@ from omnigent.config import (
     global_config_path,
     load_global_config,
     load_local_config,
+    merge_config_settings,
     resolve_effective_config,
+    update_global_config,
+    write_config_file,
 )
 from omnigent.configuration_commands import cloud as _configuration_cloud
 from omnigent.harness_aliases import canonicalize_harness
@@ -1195,6 +1198,24 @@ def _resolve_auto_open_conversation_from_config(cfg: dict[str, Any]) -> bool:  #
     return setting if setting is not None else False
 
 
+def _unset_harness_default(cfg: dict[str, object], unset_keys: tuple[str, ...]) -> tuple[str, ...]:
+    """Drop only ``harness.default`` when *unset_keys* names ``harness``.
+
+    ``config set harness=`` writes just the default, so unsetting it keeps the
+    per-harness launch commands and arguments in the same mapping.
+
+    :returns: The keys still to remove from *cfg* wholesale.
+    """
+    harness = cfg.get("harness")
+    if "harness" not in unset_keys or not isinstance(harness, dict):
+        return unset_keys
+    overrides = {key: value for key, value in harness.items() if key != "default"}
+    if not overrides:
+        return unset_keys
+    cfg["harness"] = overrides
+    return tuple(key for key in unset_keys if key != "harness")
+
+
 def _normalize_harness_scalar_on_write(
     cfg: dict[str, object],
     path: Path,
@@ -1265,22 +1286,18 @@ def _save_global_config(  # type: ignore[explicit-any]
         it, e.g. ``("providers",)`` to add one provider entry without
         dropping the rest.
     """
-    cfg = _load_global_config()
-    for key, value in settings.items():
-        if key in deep_merge_keys and isinstance(value, Mapping):
-            existing = cfg.get(key)
-            merged = dict(existing) if isinstance(existing, Mapping) else {}
-            merged.update(value)
-            cfg[key] = merged
-        else:
-            cfg[key] = value
-    for key in unset_keys:
-        cfg.pop(key, None)
     path = _effective_global_config_path()
-    _normalize_harness_scalar_on_write(cfg, path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
+
+    def update(cfg: dict[str, object]) -> None:
+        merge_config_settings(
+            cfg,
+            settings,
+            unset_keys=_unset_harness_default(cfg, unset_keys),
+            deep_merge_keys=deep_merge_keys,
+        )
+        _normalize_harness_scalar_on_write(cfg, path)
+
+    update_global_config(update, path)
 
 
 def _materialize_bundled_example(name: str) -> Path:
@@ -1355,20 +1372,15 @@ def _save_local_config(
     """
     path = Path.cwd() / _LOCAL_CONFIG_RELPATH
     cfg = _load_local_config()
-    for key, value in settings.items():
-        if key in deep_merge_keys and isinstance(value, Mapping):
-            existing = cfg.get(key)
-            merged = dict(existing) if isinstance(existing, Mapping) else {}
-            merged.update(value)
-            cfg[key] = merged
-        else:
-            cfg[key] = value
-    for key in unset_keys:
-        cfg.pop(key, None)
+    merge_config_settings(
+        cfg,
+        settings,
+        unset_keys=_unset_harness_default(cfg, unset_keys),
+        deep_merge_keys=deep_merge_keys,
+    )
     _normalize_harness_scalar_on_write(cfg, path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
+    # No lock: its file would appear beside a config that projects commit.
+    write_config_file(path, cfg)
 
 
 def _default_db_uri() -> str:
@@ -5740,7 +5752,8 @@ def server_status(json_output: bool) -> None:
     :returns: None.
     """
     info = local_server_status()
-    daemon_attached = _find_daemon_record(_LOCAL_DAEMON_MARKER) is not None
+    daemon_record = _find_daemon_record(_LOCAL_DAEMON_MARKER)
+    daemon_attached = daemon_record is not None and _pid_is_recorded_daemon(daemon_record)
     sessions: int | None = None
     if info.running and info.url is not None:
         # Session count crosses the HTTP boundary; a transient failure
@@ -13576,7 +13589,7 @@ def _start_slack_background() -> None:
     # leaves nothing on the terminal — confirm it survives a short grace and
     # surface the log tail if it didn't, instead of falsely reporting success.
     if not daemon.confirm_alive(record, grace_seconds=2.0):
-        tail = daemon.read_log_tail()
+        tail = daemon.read_log_tail(record)
         message = "The Slack bot exited immediately after starting."
         if tail:
             message += f"\nLast log lines:\n{tail}"

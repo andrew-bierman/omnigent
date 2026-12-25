@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeAlias
 
 import yaml
+from filelock import FileLock
 
 from omnigent.preferences import (
     PreferenceContext,
@@ -33,6 +35,8 @@ _Config: TypeAlias = dict[str, object]
 _CONFIG_HOME_ENV_VAR = "OMNIGENT_CONFIG_HOME"
 _GLOBAL_CONFIG_PATH = Path.home() / ".omnigent" / "config.yaml"
 _LOCAL_CONFIG_RELPATH = Path(".omnigent") / "config.yaml"
+# A save holds the lock for milliseconds; a longer wait means a stuck writer.
+_CONFIG_LOCK_TIMEOUT_S = 10.0
 
 
 def global_config_path(default_path: Path | None = None) -> Path:
@@ -268,28 +272,85 @@ def load_effective_config(
     ).config
 
 
-def save_global_config(
-    settings: Mapping[str, object],
-    *,
-    deep_merge_keys: tuple[str, ...] = (),
-    path: Path | None = None,
-) -> None:
-    """Merge *settings* into the user-level config and write it back atomically.
+@contextlib.contextmanager
+def config_write_lock(path: Path) -> Iterator[None]:
+    """Hold the user-level config's writer lock across a read-modify-write of *path*.
 
-    A reusable, runtime-safe writer (the runner and host reader persist GitHub
-    account preferences through it), mirroring the merge semantics of the CLI's
-    ``_save_global_config`` minus its harness-scalar normalization. Every key in
-    *settings* replaces its existing value wholesale, except keys in
-    *deep_merge_keys*, whose mapping value is merged one level deep into the
-    existing mapping for that key.
+    Not reentrant: call no other locking config writer while holding it.
 
-    :param settings: Key/value pairs to set.
-    :param deep_merge_keys: Keys whose mapping value is merged one level deep
-        rather than replacing the existing mapping.
+    :raises filelock.Timeout: Another process held the lock for too long.
+    """
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(f"{target}.lock", mode=0o600, timeout=_CONFIG_LOCK_TIMEOUT_S)
+    # A filesystem without file locks still gets the atomic replace.
+    with contextlib.suppress(NotImplementedError):
+        lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def write_config_file(path: Path, cfg: Mapping[str, object]) -> None:
+    """Replace the YAML config at *path* atomically, following a symlink to its target.
+
+    :param path: Config file to write; its parent directory is created if absent.
+    :param cfg: Full config contents.
+    """
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # The temporary file is unique, so concurrent writers never share an open file.
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f"{target.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as config_file:
+            yaml.safe_dump(dict(cfg), config_file, default_flow_style=False, sort_keys=True)
+        with contextlib.suppress(FileNotFoundError):
+            # mkstemp creates the file owner-only; keep the config's own mode.
+            os.chmod(tmp, target.stat().st_mode & 0o777)
+        try:
+            os.replace(tmp, target)
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise
+            # A config bind-mounted as a single file can't be replaced, only rewritten.
+            target.write_bytes(tmp.read_bytes())
+            tmp.unlink()
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def update_global_config(update: Callable[[_Config], None], path: Path | None = None) -> None:
+    """Apply *update* to the user-level config as one locked, atomic read-modify-write.
+
+    :param update: Edits the freshly loaded config in place; raising leaves the file as it was.
     :param path: Config path override (defaults to :func:`global_config_path`).
+    :raises yaml.YAMLError: The current file isn't valid YAML; it is left as it was.
+    :raises ValueError: The current file isn't a mapping; it is left as it was.
     """
     resolved = path or global_config_path()
-    cfg = load_global_config(resolved)
+    with config_write_lock(resolved):
+        cfg = load_global_config(resolved)
+        if not isinstance(cfg, dict):
+            raise ValueError(f"{resolved} isn't a mapping")
+        update(cfg)
+        write_config_file(resolved, cfg)
+
+
+def merge_config_settings(
+    cfg: _Config,
+    settings: Mapping[str, object],
+    *,
+    unset_keys: Sequence[str] = (),
+    deep_merge_keys: Sequence[str] = (),
+) -> None:
+    """Merge *settings* into *cfg* in place, then drop *unset_keys*.
+
+    Every key replaces its existing value wholesale, except keys in
+    *deep_merge_keys*, whose mapping value is merged one level deep.
+    """
     for key, value in settings.items():
         if key in deep_merge_keys and isinstance(value, Mapping):
             existing = cfg.get(key)
@@ -298,21 +359,29 @@ def save_global_config(
             cfg[key] = merged
         else:
             cfg[key] = value
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic replace so a crash mid-write can't truncate the user's config. The
-    # temporary file is unique, so concurrent writers never share an open file.
-    fd, tmp_name = tempfile.mkstemp(dir=resolved.parent, prefix=f"{resolved.name}.", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w") as config_file:
-            yaml.safe_dump(cfg, config_file, default_flow_style=False, sort_keys=True)
-        with contextlib.suppress(FileNotFoundError):
-            # mkstemp creates the file owner-only; keep the config's own mode.
-            os.chmod(tmp, resolved.stat().st_mode & 0o777)
-        os.replace(tmp, resolved)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    for key in unset_keys:
+        cfg.pop(key, None)
+
+
+def save_global_config(
+    settings: Mapping[str, object],
+    *,
+    deep_merge_keys: tuple[str, ...] = (),
+    path: Path | None = None,
+) -> None:
+    """Merge *settings* into the user-level config and write it back atomically.
+
+    A caller whose new value depends on the current config must use
+    :func:`update_global_config`, so that its read happens under the lock too.
+
+    :param settings: Key/value pairs to set.
+    :param deep_merge_keys: Keys whose mapping value is merged one level deep
+        rather than replacing the existing mapping.
+    :param path: Config path override (defaults to :func:`global_config_path`).
+    """
+    update_global_config(
+        lambda cfg: merge_config_settings(cfg, settings, deep_merge_keys=deep_merge_keys), path
+    )
 
 
 def _github_accounts(cfg: _Config) -> dict[str, object]:
@@ -367,26 +436,32 @@ def set_github_account_preference(
     :param login: GitHub login to prefer, or ``None``/empty to clear the entry.
     :param path: Config path override (defaults to :func:`global_config_path`).
     """
-    resolved = path or global_config_path()
-    github = load_global_config(resolved).get("github")
-    github_block = dict(github) if isinstance(github, Mapping) else {}
-    accounts = _github_accounts({"github": github_block})
-    key = workspace_key
-    if login:
-        accounts[key] = login
-    else:
-        accounts.pop(key, None)
-    github_block["accounts"] = accounts
-    save_global_config({"github": github_block}, path=resolved)
+
+    def update(cfg: _Config) -> None:
+        github = cfg.get("github")
+        github_block = dict(github) if isinstance(github, Mapping) else {}
+        accounts = _github_accounts(cfg)
+        if login:
+            accounts[workspace_key] = login
+        else:
+            accounts.pop(workspace_key, None)
+        github_block["accounts"] = accounts
+        cfg["github"] = github_block
+
+    update_global_config(update, path)
 
 
 __all__ = [
+    "config_write_lock",
     "github_account_preference",
     "global_config_path",
     "load_effective_config",
     "load_global_config",
     "load_local_config",
+    "merge_config_settings",
     "resolve_effective_config",
     "save_global_config",
     "set_github_account_preference",
+    "update_global_config",
+    "write_config_file",
 ]

@@ -517,7 +517,7 @@ def _fake_run_kiro_native_capture(
 
 
 def test_claude_command_resume_binds_session_and_passes_unknown_args(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """
     ``omnigent claude --resume <conv_id>`` binds the Omnigent
@@ -532,6 +532,8 @@ def test_claude_command_resume_binds_session_and_passes_unknown_args(
     tokens land in ``claude_args`` raw, and the wrapper takes it from
     there.
     """
+    # The command records a host identity in the user-level config.
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     captured: dict[str, object] = {}
     monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
     monkeypatch.setattr(
@@ -6602,6 +6604,28 @@ def test_config_unset_removes_key(
     # server must be gone; default_agent must remain
     assert "server" not in cfg
     assert cfg["default_agent"] == "examples/hello_world.yaml"
+
+
+@pytest.mark.parametrize("global_scope", [False, True])
+def test_config_unset_harness_keeps_launch_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, global_scope: bool
+) -> None:
+    """Unsetting the default undoes ``config set harness=``, not hand-written overrides."""
+    global_path = tmp_path / "config.yaml"
+    monkeypatch.setattr("omnigent.cli._GLOBAL_CONFIG_PATH", global_path)
+    monkeypatch.chdir(tmp_path)
+    path = global_path if global_scope else tmp_path / ".omnigent" / "config.yaml"
+    path.parent.mkdir(exist_ok=True)
+    override = {"claude-native": {"command": "/opt/claude-wrapper", "args": ["--foo"]}}
+    path.write_text(yaml.safe_dump({"harness": {"default": "claude-sdk", **override}}))
+    command = ["config", "unset", *(["--global"] if global_scope else []), "harness"]
+
+    assert CliRunner().invoke(cli, command).exit_code == 0
+    assert yaml.safe_load(path.read_text()) == {"harness": override}
+
+    path.write_text(yaml.safe_dump({"harness": {"default": "claude-sdk"}}))
+    assert CliRunner().invoke(cli, command).exit_code == 0
+    assert yaml.safe_load(path.read_text()) == {}
 
 
 @pytest.mark.parametrize("key", ["unknown", "harness.pi.command", "harness.pi.args"])

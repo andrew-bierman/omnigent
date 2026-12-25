@@ -884,6 +884,42 @@ def test_refresh_stored_token_renews_and_rotates(token_dir, monkeypatch) -> None
     assert load_token("http://localhost:6767") == "fresh"
 
 
+@pytest.mark.parametrize("change", ["login", "logout"])
+def test_refresh_does_not_undo_a_login_or_logout_made_meanwhile(
+    token_dir, monkeypatch, change: str
+) -> None:
+    import httpx
+
+    from omnigent.cli_auth import _load_entry, clear_token, refresh_stored_token, store_token
+
+    server = "http://localhost:6767"
+    store_token(server, "stale", "old@example.com", time.time() - 10, refresh_token="old-grant")
+
+    def _change_during_exchange(url, **_kwargs):
+        if change == "login":
+            store_token(
+                server, "new", "new@example.com", time.time() + 3600, refresh_token="new-grant"
+            )
+        else:
+            clear_token(server)
+        return httpx.Response(
+            200,
+            json={"access_token": "old-user-renewed", "expires_in": 3600},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", _change_during_exchange)
+    renewed = refresh_stored_token(server)
+
+    entry = _load_entry(server)
+    if change == "login":
+        assert renewed == "new"
+        assert entry is not None and entry["user_id"] == "new@example.com"
+        assert entry["refresh_token"] == "new-grant"
+    else:
+        assert renewed is None and entry is None
+
+
 def test_refresh_stored_token_no_material_is_none(token_dir) -> None:
     """Nothing to refresh (no entry, or no refresh token) → None, no I/O."""
     from omnigent.cli_auth import refresh_stored_token, store_token

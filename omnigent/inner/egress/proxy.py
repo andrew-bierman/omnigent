@@ -320,8 +320,10 @@ class EgressProxy:
         self._host_policy_check = host_policy_check
         self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
+        # ``ssl`` takes only ASCII text. Certificates are ASCII, but the comments
+        # naming them in a system bundle may not be.
         self._upstream_ca_cadata: str | None = (
-            upstream_ca_bundle.read_text(encoding="utf-8")
+            upstream_ca_bundle.read_text(encoding="ascii", errors="ignore")
             if upstream_ca_bundle is not None
             else None
         )

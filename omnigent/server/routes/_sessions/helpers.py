@@ -443,6 +443,7 @@ from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
 )
+from omnigent.util.json_serialization import UnsendableJsonError, json_value_transport_safe
 from omnigent.util.reasoning_effort import (
     EFFORT_VALUES,
     validate_effort,
@@ -4432,6 +4433,14 @@ def _parse_external_conversation_item(
             "external_conversation_item requires object data.item_data",
             code=ErrorCode.INVALID_INPUT,
         )
+    try:
+        # A lone surrogate can be neither stored in a text column nor streamed.
+        item_data = json_value_transport_safe(item_data)
+    except UnsendableJsonError as exc:
+        raise OmnigentError(
+            f"external_conversation_item data.item_data can't be stored: {exc}",
+            code=ErrorCode.INVALID_INPUT,
+        ) from exc
     response_id = body.data.get("response_id")
     if response_id is None:
         response_id = generate_task_id()

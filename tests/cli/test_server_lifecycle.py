@@ -491,13 +491,17 @@ def test_server_status_not_running(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "not running" in result.output
 
 
-def test_server_status_running_reports_details(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("daemon_alive", "attached"), [(True, "yes"), (False, "no")])
+def test_server_status_running_reports_details(
+    monkeypatch: pytest.MonkeyPatch, daemon_alive: bool, attached: str
+) -> None:
     """``server status`` prints url/pid/port, the live-session count, and daemon-attached state."""
     monkeypatch.setattr(
         "omnigent.cli.local_server_status",
         lambda: LocalServerInfo(running=True, pid=4321, port=8123, url="http://127.0.0.1:8123"),
     )
-    # A record exists → "host daemon attached: yes".
+    # A killed daemon leaves its record behind.
+    monkeypatch.setattr("omnigent.cli._pid_alive", lambda pid: daemon_alive)
     monkeypatch.setattr("omnigent.cli._find_daemon_record", lambda target: _record())
     monkeypatch.setattr(
         "omnigent.cli._fetch_session_pages",
@@ -510,7 +514,7 @@ def test_server_status_running_reports_details(monkeypatch: pytest.MonkeyPatch) 
     assert "http://127.0.0.1:8123" in result.output
     assert "pid 4321" in result.output
     assert "live sessions: 0" in result.output  # empty fetch → 0 live sessions
-    assert "host daemon attached: yes" in result.output
+    assert f"host daemon attached: {attached}" in result.output
 
 
 def test_server_status_json(monkeypatch: pytest.MonkeyPatch) -> None:

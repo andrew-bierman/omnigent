@@ -37,6 +37,12 @@ class _ScheduleSubagentWakeFn(Protocol):
     def __call__(self, entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None: ...
 
 
+class _SessionSnapshotFn(Protocol):
+    def __call__(
+        self, session_id: str, *, fresh: bool = False
+    ) -> Coroutine[Any, Any, _SessionSnapshot]: ...
+
+
 @dataclasses.dataclass(frozen=True)
 class SubagentRecovery:
     """Sub-agent recovery helpers the rest of the runner app calls."""
@@ -56,7 +62,7 @@ def build_subagent_recovery(
     _background_tasks: set[asyncio.Task[Any]],
     _schedule_subagent_wake: _ScheduleSubagentWakeFn,
     _session_inboxes: dict[str, asyncio.Queue[_JsonObject]],
-    _session_snapshot: Callable[[str], Coroutine[Any, Any, _SessionSnapshot]],
+    _session_snapshot: _SessionSnapshotFn,
     _session_sub_agent_names: dict[str, str],
     _subagent_recovery_tasks: dict[str, asyncio.Task[None]],
     server_client: httpx.AsyncClient,
@@ -87,18 +93,29 @@ def build_subagent_recovery(
             return None
         try:
             snapshot = await _session_snapshot(conv_id)
+            parent_id = snapshot.parent_session_id
+            if not parent_id or parent_id == conv_id:
+                return None
+            # The cached read can predate the child's latest dispatch.
+            current = await _session_snapshot(conv_id, fresh=True)
         except Exception:  # noqa: BLE001 — best-effort recovery
             return None
-        parent_id = snapshot.parent_session_id
-        if not parent_id or parent_id == conv_id:
-            return None
+        if current.ok:
+            snapshot = current
+        existing = get_subagent_work(conv_id)
+        if existing is not None:
+            return existing
         agent = snapshot.sub_agent_name or snapshot.agent_name or "sub-agent"
+        _, separator, instance = (snapshot.title or "").partition(f"{agent}:")
         return register_subagent_work(
             parent_session_id=parent_id,
             child_session_id=conv_id,
             agent=agent,
-            title=snapshot.sub_agent_name or "",
+            title=instance if separator and instance else snapshot.sub_agent_name or "",
             wrapper_label=snapshot.wrapper_label,
+            # The drain's receipt must name the dispatch the child is stamped with,
+            # or the next restart delivers this result again.
+            work_id=snapshot.undelivered_dispatch_id,
         )
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:

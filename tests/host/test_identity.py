@@ -414,7 +414,9 @@ def test_reset_host_id_write_is_atomic_and_preserves_config_on_dump_failure(
 
     # The original config survives untouched, and no temp file is left behind.
     assert config_path.read_text() == original
-    leftovers = [p for p in tmp_path.iterdir() if p.name != "config.yaml"]
+    leftovers = [
+        p for p in tmp_path.iterdir() if p.name not in {"config.yaml", "config.yaml.lock"}
+    ]
     assert leftovers == [], f"atomic write left temp files behind: {leftovers}"
 
 
