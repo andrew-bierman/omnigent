@@ -1602,7 +1602,8 @@ def test_bounded_list_latest_message_items_uses_per_conversation_limit_and_match
         # c1(1) + c0(3: 4+4+2) + c2(1) + c3(2: 4+2) + c4(1) + unknown(1) + other_ws(1) = 10 reads.
         assert len(selects) == 10
         # Row budget 8 splits across 5 isolated DB transactions (mid-conversation on c0 and c3).
-        assert multi_txns == [5, 5]
+        # The extra end is the ambient scope's checkout, released before paging.
+        assert multi_txns == [5, 6]
         assert not any("row_number()" in s.lower() for s, _ in selects)
         cursor_pages = [s for s, _ in selects if "<" in s]
         assert len(cursor_pages) == 3  # c0 pages 2 & 3 + c3 page 2
@@ -14364,3 +14365,85 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+def test_bounded_runner_listing_runs_on_d1_within_its_parameter_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1 takes no per-branch LIMIT inside UNION ALL and binds at most 100 parameters."""
+    from importlib import import_module
+
+    from sqlalchemy import create_engine
+
+    from omnigent.db.utils import make_named_managed_session_maker
+
+    # Registers the local SQLite dialect that carries D1's dialect name.
+    import_module("tests.db.test_migration_conversation_metadata_sidebar_live_state")
+    path = tmp_path / "d1.db"
+    store = SqlAlchemyConversationStore(f"sqlite:///{path}")
+    runner = "runner_d1"
+    created = [store.create_conversation(runner_id=runner) for _ in range(105)]
+    for conv in created:
+        store.set_labels(conv.id, {"a_label": conv.id[:4], "z_label": conv.id[-4:]})
+
+    engine = create_engine(f"cloudflare_d1+local_sqlite:///{path}")
+    bound: list[int] = []
+
+    def _count(_conn: Any, _cur: Any, _stmt: str, params: Any, _ctx: Any, _many: bool) -> None:
+        bound.append(len(params))
+
+    event.listen(engine, "before_cursor_execute", _count)
+    for name in ("_session", "_conv_session"):
+        maker = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.conversation_store"
+        )
+        monkeypatch.setattr(store, name, maker)
+    monkeypatch.setattr(store, "_conv_engine", engine)
+
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS}):
+            everything = store.list_conversations_by_runner_id(runner)
+            exact = store.list_conversations_by_runner_id(runner, label_keys=("a_label",))
+    finally:
+        engine.dispose()
+
+    assert [c.id for c in everything] == sorted(c.id for c in created)
+    assert all(c.labels == {"a_label": c.id[:4], "z_label": c.id[-4:]} for c in everything)
+    assert all(c.labels == {"a_label": c.id[:4]} for c in exact)
+    assert bound and max(bound) <= 100
+
+
+def test_bounded_latest_messages_reuse_the_only_pool_slot_in_a_read_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ambient read scope's checkout must not starve the paged message read."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.utils import make_named_managed_session_maker, shared_read_scope
+
+    path = tmp_path / "one_slot.db"
+    store = SqlAlchemyConversationStore(f"sqlite:///{path}")
+    conv = store.create_conversation()
+    store.append(conv.id, [_message("hello")])
+    engine = create_engine(
+        f"sqlite:///{path}", poolclass=QueuePool, pool_size=1, max_overflow=0, pool_timeout=1
+    )
+    for name, reuse in (("_conv_session", True), ("_conv_unshared_session", False)):
+        maker = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.conversation_store", reuse_shared_reads=reuse
+        )
+        monkeypatch.setattr(store, name, maker)
+    monkeypatch.setattr(store, "_engine", engine)
+    monkeypatch.setattr(store, "_session", store._conv_session)
+    monkeypatch.setattr(store, "_conv_engine", engine)
+
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS}), shared_read_scope():
+            with store._conv_session("warm") as session:
+                session.execute(text("SELECT 1"))
+            items = store.list_latest_message_items_for_conversations([conv.id])
+    finally:
+        engine.dispose()
+
+    assert len(items[conv.id]) == 1

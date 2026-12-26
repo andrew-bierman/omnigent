@@ -1414,12 +1414,17 @@ _RUNNER_SESSIONS_PAGE_SIZE = 500
 _RUNNER_SESSIONS_ID_CHUNK_SIZE = 200
 _RUNNER_SESSION_LABELS_PAGE_SIZE = 500
 _RUNNER_SESSION_LABELS_UNION_CONVS = 10
+# D1 caps a statement at 100 bound parameters: one id chunk plus the workspace,
+# and two label branches of up to six binds per conversation.
+_RUNNER_SESSIONS_D1_ID_CHUNK_SIZE = 90
+_RUNNER_SESSION_LABELS_D1_UNION_CONVS = 8
 
 
 def _fetch_runner_session_labels(
     open_session: Callable[[], AbstractContextManager[Session]],
     conversation_ids: list[str],
     *,
+    dialect_name: str,
     keys: tuple[str, ...] | None = None,
 ) -> dict[str, dict[str, str]]:
     """
@@ -1431,9 +1436,11 @@ def _fetch_runner_session_labels(
 
     :param open_session: Factory yielding a managed conversation-database session.
     :param conversation_ids: At most ``_RUNNER_SESSIONS_ID_CHUNK_SIZE`` distinct ids.
+    :param dialect_name: The engine's dialect name; sizes and shapes D1 statements.
     :param keys: Optional exact label keys to load; ``None`` loads all ordinary labels.
     :returns: Mapping ``{conversation_id: {key: value}}``; ids with no labels are absent.
     """
+    is_d1 = dialect_name == "cloudflare_d1"
     out: dict[str, dict[str, str]] = {}
     unique_ids = sorted(set(conversation_ids))
     if not unique_ids or keys == ():
@@ -1449,7 +1456,7 @@ def _fetch_runner_session_labels(
     if keys is not None:
         exact_keys = list(dict.fromkeys(keys))
         exact_key_set = set(exact_keys)
-        max_pairs = _RUNNER_SESSIONS_ID_CHUNK_SIZE
+        max_pairs = _RUNNER_SESSIONS_D1_ID_CHUNK_SIZE if is_d1 else _RUNNER_SESSIONS_ID_CHUNK_SIZE
         for key_start in range(0, len(exact_keys), max_pairs):
             key_chunk = exact_keys[key_start : key_start + max_pairs]
             ids_per_statement = max(1, max_pairs // len(key_chunk))
@@ -1473,7 +1480,9 @@ def _fetch_runner_session_labels(
         return out
 
     page_size = _RUNNER_SESSION_LABELS_PAGE_SIZE
-    union_convs = _RUNNER_SESSION_LABELS_UNION_CONVS
+    union_convs = (
+        _RUNNER_SESSION_LABELS_D1_UNION_CONVS if is_d1 else _RUNNER_SESSION_LABELS_UNION_CONVS
+    )
     # Walk the two disjoint non-receipt key intervals per conversation using bounded UNION ALL
     # equality-seek batches (<= 10 conversations * 2 intervals * 500 rows = 10,000 <= 10,001) so
     # every engine seeks PRIMARY directly without IN-before-ORDER-BY.
@@ -1499,9 +1508,16 @@ def _fetch_runner_session_labels(
             for range_idx, key_range in enumerate(key_ranges)
         ]
         with open_session() as session:
-            if session.get_bind().dialect.name == "sqlite":
+            if dialect_name == "sqlite":
                 # SQLite rejects parenthesized per-branch ORDER BY/LIMIT inside UNION ALL.
                 batch_rows = [row for branch in branches for row in session.execute(branch).all()]
+            elif is_d1:
+                # Same restriction, but each D1 statement is an HTTP round trip.
+                batch_rows = list(
+                    session.execute(
+                        union_all(*(select(branch.subquery()) for branch in branches))
+                    ).all()
+                )
             else:
                 batch_rows = list(session.execute(union_all(*branches)).all())
         counts: dict[tuple[str, int], int] = {}
@@ -6236,6 +6252,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Roll over a fresh unshared transaction at the page-budget boundary, carrying
             # ``last_position`` across transactions so even a large ``per_conversation_limit``
             # or ambient ``shared_read_scope()`` cannot hold an unbounded transaction open.
+            release_shared_read_session(self._conv_engine)
             bounded_rows: list[Row[Any]] = []
             pending: list[tuple[str, int, int | None]] = [
                 (cid, per_conversation_limit, None) for cid in query_ids
@@ -9862,8 +9879,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         conv_ids = [m.id for m in meta_rows_paged]
         meta_by_id = {m.id: m for m in meta_rows_paged}
         result: list[Conversation] = []
-        for start in range(0, len(conv_ids), _RUNNER_SESSIONS_ID_CHUNK_SIZE):
-            id_chunk = conv_ids[start : start + _RUNNER_SESSIONS_ID_CHUNK_SIZE]
+        dialect_name = self._conv_engine.dialect.name
+        id_chunk_size = (
+            _RUNNER_SESSIONS_D1_ID_CHUNK_SIZE
+            if dialect_name == "cloudflare_d1"
+            else _RUNNER_SESSIONS_ID_CHUNK_SIZE
+        )
+        for start in range(0, len(conv_ids), id_chunk_size):
+            id_chunk = conv_ids[start : start + id_chunk_size]
             with self._conv_session("list_conversations_by_runner_id") as ap_sess:
                 ap_rows = (
                     ap_sess.execute(
@@ -9882,6 +9905,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             labels_by_conv = _fetch_runner_session_labels(
                 lambda: self._conv_session("list_conversations_by_runner_id"),
                 found_ids,
+                dialect_name=dialect_name,
                 keys=label_keys,
             )
             for conv_id in found_ids:

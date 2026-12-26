@@ -192,7 +192,7 @@ from omnigent.runner.native import (
 )
 from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
-from omnigent.runner.native_controls import build_native_controls
+from omnigent.runner.native_controls import build_native_controls, wait_for_ingest_turn
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runner.proxy_mcp_manager import McpTurnContext, ProxyMcpManager
 from omnigent.runner.resource_registry import (
@@ -6679,9 +6679,15 @@ def create_runner_app(
         if _cond is None:
             _cond = asyncio.Condition()
             _ingest_cond[session_id] = _cond
-        async with _cond:
-            while _ingest_now_serving.get(session_id, 0) != _seq:
-                await _cond.wait()
+        if not await wait_for_ingest_turn(
+            session_id,
+            _seq,
+            _cond,
+            conds=_ingest_cond,
+            now_serving=_ingest_now_serving,
+            background_tasks=_background_tasks,
+        ):
+            return
         try:
             if session_id in _active_turns:
                 return
@@ -10072,9 +10078,18 @@ def create_runner_app(
             if _cond is None:
                 _cond = asyncio.Condition()
                 _ingest_cond[conversation_id] = _cond
-            async with _cond:
-                while _ingest_now_serving.get(conversation_id, 0) != _seq:
-                    await _cond.wait()
+            if not await wait_for_ingest_turn(
+                conversation_id,
+                _seq,
+                _cond,
+                conds=_ingest_cond,
+                now_serving=_ingest_now_serving,
+                background_tasks=_background_tasks,
+            ):
+                return JSONResponse(
+                    status_code=410,
+                    content={"error": "session_gone", "detail": "The session was deleted."},
+                )
             turn_started = False
             try:
                 accepted = _message_already_taken(conversation_id, message_body)
