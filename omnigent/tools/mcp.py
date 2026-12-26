@@ -21,7 +21,7 @@ import os
 import shlex
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -29,6 +29,7 @@ from typing import Any, TypeVar
 from urllib.parse import urlparse
 
 import httpx
+from anyio import BrokenResourceError, ClosedResourceError
 from anyio.streams.memory import (
     MemoryObjectReceiveStream,
     MemoryObjectSendStream,
@@ -572,6 +573,13 @@ class McpServerConnection:
         default=None, init=False, repr=False
     )
     _discovered_tools: list[McpToolDef] = field(default_factory=list, init=False, repr=False)
+    # Set between a successful ``connect()`` and ``close()``. While set, a
+    # missing session means an outage to reconnect from, not caller misuse.
+    _opened: bool = field(default=False, init=False, repr=False)
+    # Session whose transport failed a call. Callers that lost the same session
+    # reconnect once: whoever finds a different live session reuses it.
+    _broken_session: ClientSession | None = field(default=None, init=False, repr=False)
+    _reconnect_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _breaker: _CircuitBreaker = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -601,8 +609,13 @@ class McpServerConnection:
             session initialize, or tool discovery is propagated
             here via the ready future.
         """
-        loop = asyncio.get_running_loop()
-        self._ready_future = loop.create_future()
+        tools = await self._start_lifecycle()
+        self._opened = True
+        return tools
+
+    async def _start_lifecycle(self) -> list[McpToolDef]:
+        """Schedule a lifecycle task and wait until its session is ready."""
+        self._ready_future = asyncio.get_running_loop().create_future()
         self._close_event = asyncio.Event()
         self._lifecycle_task = asyncio.create_task(self._run_lifecycle())
         return await self._ready_future
@@ -638,7 +651,7 @@ class McpServerConnection:
         :raises McpServerDisabledError: If the circuit breaker is
             tripped.
         """
-        if self._session is None:
+        if self._session is None and not self._opened:
             raise RuntimeError(
                 f"MCP server {self.config.name!r} has no live "
                 f"session — call connect() before call_tool()"
@@ -689,9 +702,13 @@ class McpServerConnection:
             an ``InputRequiredResult`` requiring user input before
             the tool can execute.
         """
-        if self._session is None:
-            raise RuntimeError("MCP session not initialized — call connect() first")
         async with self._call_lock:
+            session = self._session
+            if session is None:
+                # Another caller may have lost the session while this one queued.
+                if self._opened:
+                    raise ConnectionError(f"MCP server {self.config.name!r} connection was lost")
+                raise RuntimeError("MCP session not initialized — call connect() first")
             self._active_session_id = session_id
             # Scope the unhealthy-transport signal to this attempt:
             # bumping the serial invalidates recordings from any
@@ -701,7 +718,11 @@ class McpServerConnection:
             self._call_serial += 1
             self._transport_error = None
             try:
-                result = await self._session.call_tool(name=name, arguments=arguments)
+                result = await session.call_tool(name=name, arguments=arguments)
+            except Exception as exc:
+                if _is_connection_error(exc) or _is_dead_session_timeout(exc, self):
+                    self._broken_session = session
+                raise
             finally:
                 self._active_session_id = None
 
@@ -808,16 +829,23 @@ class McpServerConnection:
         the original ``connect()`` is still valid, but the
         session needs to be live for the next ``call_tool``.
 
+        Concurrent callers that lost the same session share one
+        reconnect, so none closes the session another just opened.
+
         Same task-identity rule as :meth:`connect` applies: the
         new lifecycle task owns the new transport + session
         end to end.
+
+        :raises RuntimeError: If the connection was closed on purpose.
         """
-        await self.close()
-        loop = asyncio.get_running_loop()
-        self._ready_future = loop.create_future()
-        self._close_event = asyncio.Event()
-        self._lifecycle_task = asyncio.create_task(self._run_lifecycle())
-        await self._ready_future
+        async with self._reconnect_lock:
+            if self._session is not None and self._session is not self._broken_session:
+                return
+            await self._stop_lifecycle()
+            if not self._opened:
+                raise RuntimeError(f"MCP server {self.config.name!r} connection is closed")
+            await self._start_lifecycle()
+            self._broken_session = None
 
     async def _run_lifecycle(self) -> None:
         """
@@ -884,6 +912,8 @@ class McpServerConnection:
                 # signal recorded on the previous connection.
                 self._transport_error = None
                 discovered = await self._discover_or_use_cache()
+                if ready.done():
+                    return  # The connect() caller was cancelled; nobody owns this session.
                 ready.set_result(discovered)
                 # Hold transport + session open until close() signals.
                 # All call_tool() invocations during this window run
@@ -894,6 +924,14 @@ class McpServerConnection:
             # ``async with`` exits HERE on this task → cancel scopes
             # opened by stdio_client / sse_client / ClientSession are
             # torn down by the same task that entered them. ✓
+        except asyncio.CancelledError:
+            if not ready.done():
+                ready.set_exception(
+                    ConnectionError(
+                        f"MCP server {self.config.name!r} was closed before it was ready"
+                    )
+                )
+            raise
         # Lifecycle task: any failure routes to the ready future on
         # startup, or to the logger on steady state. Letting an
         # exception bubble out of the task would leave the ready
@@ -968,18 +1006,28 @@ class McpServerConnection:
         from the caller. Safe to call multiple times or if
         :meth:`connect` was never called.
         """
+        self._opened = False
+        await self._stop_lifecycle()
+
+    async def _stop_lifecycle(self) -> None:
+        """Stop the current lifecycle task, even one still connecting."""
+        task = self._lifecycle_task
+        ready = self._ready_future
         if self._close_event is not None:
             self._close_event.set()
-        task = self._lifecycle_task
         if task is not None and not task.done():
-            # Logged inside ``_run_lifecycle``; caller (RunnerMcpManager.shutdown)
-            # only cares that close() ran to completion.
-            with suppress(Exception):
-                await task
-        self._lifecycle_task = None
-        self._close_event = None
-        self._ready_future = None
-        self._session = None
+            # The close event is only read once ready; before that, an
+            # unresponsive server would hold the handshake open forever.
+            if ready is None or not ready.done() or ready.cancelled():
+                task.cancel()
+            # Failures are logged inside ``_run_lifecycle``; callers only
+            # care that teardown ran to completion.
+            await asyncio.wait({task})
+        if self._lifecycle_task is task:
+            self._lifecycle_task = None
+            self._close_event = None
+            self._ready_future = None
+            self._session = None
 
     def _check_cache(self) -> list[McpToolDef] | None:
         """
@@ -1526,6 +1574,10 @@ _CONNECTION_ERROR_TYPES = (
     # transport-error 408 path instead, but retried here too if it
     # ever propagates directly.
     httpx.RemoteProtocolError,
+    # The transport ended before the request was written, e.g. a stdio
+    # server that exited between calls.
+    BrokenResourceError,
+    ClosedResourceError,
 )
 
 
@@ -1549,11 +1601,14 @@ def _is_connection_error(exc: BaseException) -> bool:
     ``Session terminated`` (32600) raised when the server no longer
     knows the session id (e.g. it restarted). Returns ``False`` for
     tool-level errors (invalid args, tool not found) which should not
-    trigger a reconnect.
+    trigger a reconnect. A transport's task group wraps its failure in an
+    exception group, which counts when any member is connection-related.
 
     :param exc: The exception to classify.
     :returns: ``True`` if the error is connection-related.
     """
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_connection_error(member) for member in exc.exceptions)
     if isinstance(exc, _CONNECTION_ERROR_TYPES):
         return True
     if isinstance(exc, McpError):
@@ -1681,7 +1736,8 @@ async def _call_tool_with_reconnect(
     """
     last_exc: Exception | None = None
     total_tries = retry.max_retries + 1
-    needs_reconnect = False
+    # An earlier call may have run out of retries while the server was down.
+    needs_reconnect = conn._session is None
 
     for attempt in range(total_tries):
         try:

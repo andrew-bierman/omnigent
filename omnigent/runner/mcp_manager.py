@@ -259,6 +259,8 @@ class _SharedServerEntry:
     error: str | None = None
     ref_count: int = 0
     connect_task: asyncio.Task[None] | None = None
+    # Callers waiting on ``connect_task``; the last one to give up cancels it.
+    connect_waiters: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
@@ -643,7 +645,7 @@ class RunnerMcpManager:
             for ref in refs:
                 self._retain_server_ref(ref.entry)
             connect_tasks = {
-                ref.server_hash: task
+                ref.server_hash: (ref.entry, task)
                 for ref in refs
                 if (task := self._ensure_connect_task(ref.entry, entry.spec_hash)) is not None
             }
@@ -651,8 +653,12 @@ class RunnerMcpManager:
         try:
             if connect_tasks:
                 try:
-                    # Connects are pooled: a cancelled caller must not cancel them.
-                    await asyncio.gather(*map(asyncio.shield, connect_tasks.values()))
+                    await asyncio.gather(
+                        *(
+                            self._await_connect(server, task)
+                            for server, task in connect_tasks.values()
+                        )
+                    )
                 except Exception:
                     _logger.exception(
                         "runner mcp connect task raised; surfacing partial results",
@@ -726,7 +732,7 @@ class RunnerMcpManager:
                     connect_task = self._ensure_connect_task(ref.entry, entry.spec_hash)
 
                 if connect_task is not None:
-                    await asyncio.shield(connect_task)
+                    await self._await_connect(ref.entry, connect_task)
                 if (
                     ref.entry.error is None
                     and ref.entry.connection is not None
@@ -884,7 +890,9 @@ class RunnerMcpManager:
             self._servers.clear()
             self._lru.clear()
             for task in connect_tasks:
-                task.cancel()
+                # A second cancel would interrupt the connection's own cleanup.
+                if not task.cancelling():
+                    task.cancel()
 
         if connect_tasks:
             await asyncio.gather(*connect_tasks, return_exceptions=True)
@@ -1021,7 +1029,7 @@ class RunnerMcpManager:
         if server.connect_task is not None and not server.connect_task.done():
             return
 
-        self._servers.pop(server.server_hash, None)
+        self._forget_server(server)
         conn = server.connection
         server.connection = None
         server.tools = []
@@ -1098,12 +1106,32 @@ class RunnerMcpManager:
         """Return an in-flight shared connect task, creating one if needed."""
         if server.connection is not None or server.refused:
             return None
-        if server.connect_task is None or server.connect_task.done():
+        task = server.connect_task
+        # A cancelled connect may still be unwinding; joining it would fail this caller.
+        if task is None or task.done() or task.cancelling():
             server.connect_task = asyncio.create_task(
                 self._connect_server(server, spec_hash),
                 name=f"runner-mcp-connect:{server.server_hash}",
             )
         return server.connect_task
+
+    async def _await_connect(self, server: _SharedServerEntry, task: asyncio.Task[None]) -> None:
+        """Wait for a shared connect without letting one cancelled caller stop it for others."""
+        server.connect_waiters += 1
+        try:
+            await asyncio.shield(task)
+        finally:
+            server.connect_waiters -= 1
+            if server.connect_waiters == 0 and not task.done() and not task.cancelling():
+                # A later caller may replace it, so shutdown() must still wait for its cleanup.
+                self._evict_tasks.add(task)
+                task.add_done_callback(self._evict_tasks.discard)
+                task.cancel()
+
+    def _forget_server(self, server: _SharedServerEntry) -> None:
+        """Drop *server* from the pool unless a newer entry took its key. Caller holds lock."""
+        if self._servers.get(server.server_hash) is server:
+            del self._servers[server.server_hash]
 
     async def _connect_server(self, server: _SharedServerEntry, spec_hash: str) -> None:
         """Connect one shared MCP server if needed."""
@@ -1165,7 +1193,7 @@ class RunnerMcpManager:
                     server.tools = tools
                     server.error = None
                     if server.ref_count <= 0:
-                        self._servers.pop(server.server_hash, None)
+                        self._forget_server(server)
                         server.connection = None
                         server.tools = []
                         close_after_connect = conn
@@ -1184,7 +1212,7 @@ class RunnerMcpManager:
                 if server.connect_task is current_task:
                     server.connect_task = None
                 if server.ref_count <= 0:
-                    self._servers.pop(server.server_hash, None)
+                    self._forget_server(server)
                     if server.connection is not None:
                         cleanup_conn = server.connection
                         server.connection = None

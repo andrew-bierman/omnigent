@@ -706,6 +706,76 @@ async def test_shutdown_cancels_in_flight_schema_connect(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("abandoned_by", ["schemas_for", "call_tool"])
+async def test_cancelled_caller_leaves_shared_connect_running_for_others(
+    monkeypatch: pytest.MonkeyPatch,
+    abandoned_by: str,
+) -> None:
+    """Interrupting one session's lookup must not cancel another's; the last one out does."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    outcomes: list[str] = []
+
+    class _GatedConn(_FakeConn):
+        def __init__(self, **_kwargs: Any) -> None:
+            super().__init__([_make_tool_def("search")])
+
+        async def connect(self) -> list[McpToolDef]:
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                outcomes.append("cancelled")
+                raise
+            outcomes.append("connected")
+            return await super().connect()
+
+    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _GatedConn)
+    manager = RunnerMcpManager()
+    spec = _make_spec(_make_config("github"))
+
+    def start(kind: str) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            manager.schemas_for(spec)
+            if kind == "schemas_for"
+            else manager.call_tool(spec, "github__search", {})
+        )
+
+    try:
+        abandoned = start(abandoned_by)
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        survivor = start("schemas_for")
+        await asyncio.sleep(0.05)
+        abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+        assert outcomes == []
+        release.set()
+        result = await asyncio.wait_for(survivor, timeout=5.0)
+        assert result.tool_names == {"github__search"}
+        assert outcomes == ["connected"]
+    finally:
+        await manager.shutdown()
+
+    # With nobody left waiting, the connect is stopped and a retry starts afresh.
+    release.clear()
+    started.clear()
+    outcomes.clear()
+    manager = RunnerMcpManager()
+    try:
+        only_caller = start(abandoned_by)
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        only_caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await only_caller
+        release.set()
+        assert (await manager.schemas_for(spec)).tool_names == {"github__search"}
+        assert outcomes == ["cancelled", "connected"]
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_evicted_spec_closes_late_completed_shared_connect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
