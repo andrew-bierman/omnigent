@@ -247,6 +247,19 @@ async def test_rearms_after_firing() -> None:
     assert len(seam.timers) == armed_before + 1
 
 
+async def test_fire_before_its_slot_does_not_fire_the_slot_again() -> None:
+    """The wall clock can step back while a timer waits, so it wakes before its slot."""
+    scheduler, clock, seam, fired = _make([_task("a")])
+    await scheduler.start()
+    slot = clock.now() + seam.live()[-1].delay
+    clock.advance(seam.live()[-1].delay - 5.0)
+
+    await seam.fire_latest()
+
+    assert fired.calls == [(0, "a")]
+    assert clock.now() + seam.live()[-1].delay == slot + 3600
+
+
 # ── overlap SKIP ─────────────────────────────────────────────────────────────
 
 

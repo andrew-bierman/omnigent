@@ -287,10 +287,15 @@ class ScheduledTaskScheduler:
         self._jobs[(task.workspace_id, task.id)] = job
         self._arm(job)
 
-    def _arm(self, job: _Job) -> None:
-        """Compute the next fire and arm a (possibly capped) timer for it."""
+    def _arm(self, job: _Job, *, handled_epoch: float | None = None) -> None:
+        """Compute the next fire and arm a (possibly capped) timer for it.
+
+        :param handled_epoch: The slot just handled. If the wall clock stepped back
+            while its timer waited, that slot is still ahead and must not fire again.
+        """
         now_epoch = self._now()
-        after = datetime.fromtimestamp(now_epoch, tz=_UTC)
+        after_epoch = now_epoch if handled_epoch is None else max(now_epoch, handled_epoch)
+        after = datetime.fromtimestamp(after_epoch, tz=_UTC)
         try:
             next_run = job.trigger.next_fire_after(after, job.tz)
         except RRuleValidationError as exc:
@@ -315,6 +320,7 @@ class ScheduledTaskScheduler:
 
     async def _fire_and_rearm(self, job: _Job) -> None:
         """Timer callback: fire if due, then always re-arm for the next slot."""
+        handled_epoch: float | None = None
         try:
             now_epoch = self._now()
             scheduled = job.next_run_epoch
@@ -325,12 +331,13 @@ class ScheduledTaskScheduler:
                 and scheduled - now_epoch > _DUE_TOLERANCE_S
             )
             if not early_wake and scheduled is not None:
+                handled_epoch = scheduled
                 await self._fire_job(job, scheduled_epoch=scheduled)
         finally:
             # Only re-arm if the job is still registered (it may have been
             # removed mid-fire).
             if self._jobs.get((job.workspace_id, job.task_id)) is job:
-                self._arm(job)
+                self._arm(job, handled_epoch=handled_epoch)
 
     async def _report_missed(self, job: _Job, observed_at: int) -> None:
         """Keep advisory history failures from interrupting task scheduling."""

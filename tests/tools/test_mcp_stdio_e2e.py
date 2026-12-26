@@ -10,18 +10,26 @@ the runner-side version of what used to be a ToolManager test.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+import os
+import signal
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 
 from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.mcp_manager import RunnerMcpManager
-from omnigent.spec.types import AgentSpec, MCPServerConfig
+from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
+from omnigent.tools.mcp import McpServerConnection, _is_connection_error
+from tests._helpers.polling import poll_until_async
 
 _ECHO_SERVER = str(Path(__file__).parent / "fixtures" / "echo_stdio_mcp_server.py")
 _ENV_PROBE_SERVER = str(Path(__file__).parent / "fixtures" / "env_probe_stdio_mcp_server.py")
+_FAULTY_SERVER = str(Path(__file__).parent / "fixtures" / "faulty_stdio_mcp_server.py")
 
 
 @pytest.fixture()
@@ -171,3 +179,124 @@ async def test_stdio_mcp_subprocess_never_sees_runner_binding_token(
         )
     finally:
         await manager.shutdown()
+
+
+def _faulty_server_config(state_dir: Path) -> MCPServerConfig:
+    """Config for the fault-driven server, with fast reconnects."""
+    return MCPServerConfig(
+        name="faulty-test",
+        transport="stdio",
+        command=sys.executable,
+        args=[_FAULTY_SERVER, str(state_dir)],
+        retry=RetryPolicy(max_retries=2, backoff_base_s=0.01, backoff_max_s=0.01, jitter=False),
+    )
+
+
+def _started_pids(state_dir: Path) -> set[int]:
+    return {int(path.name.removeprefix("pid-")) for path in state_dir.glob("pid-*")}
+
+
+def _live_pids(state_dir: Path) -> set[int]:
+    live: set[int] = set()
+    for pid in _started_pids(state_dir):
+        with contextlib.suppress(psutil.NoSuchProcess):
+            if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                live.add(pid)
+    return live
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_stdio_server_that_never_answers_handshake(tmp_path: Path) -> None:
+    """A server stuck in ``initialize`` cannot hang manager shutdown or outlive it."""
+    (tmp_path / "hang").touch()
+    spec = AgentSpec(spec_version=1, mcp_servers=[_faulty_server_config(tmp_path)])
+    manager = RunnerMcpManager()
+    schemas = asyncio.create_task(manager.schemas_for(spec))
+    try:
+        await poll_until_async(lambda: _live_pids(tmp_path), timeout_s=30.0)
+        await asyncio.wait_for(manager.shutdown(), timeout=15.0)
+        assert _live_pids(tmp_path) == set()
+    finally:
+        (tmp_path / "hang").unlink()
+        schemas.cancel()
+        await asyncio.gather(schemas, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_close_fails_pending_connect_instead_of_stranding_it(tmp_path: Path) -> None:
+    """Closing mid-handshake ends a sibling task's ``connect()`` with an error."""
+    (tmp_path / "hang").touch()
+    connection = McpServerConnection(config=_faulty_server_config(tmp_path))
+    connect = asyncio.create_task(connection.connect())
+    try:
+        await poll_until_async(lambda: _live_pids(tmp_path), timeout_s=30.0)
+        await asyncio.wait_for(connection.close(), timeout=15.0)
+        with pytest.raises(ConnectionError, match="closed before it was ready"):
+            await asyncio.wait_for(connect, timeout=5.0)
+    finally:
+        (tmp_path / "hang").unlink()
+        connect.cancel()
+        await asyncio.gather(connect, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_calls_share_one_reconnect_after_server_crash(tmp_path: Path) -> None:
+    """Callers that lose the same session start one replacement, and close() stops it."""
+    connection = McpServerConnection(config=_faulty_server_config(tmp_path))
+    await connection.connect()
+    try:
+        crashed = int(await connection.call_tool("server_pid", {}))
+        os.kill(crashed, signal.SIGKILL)
+        answers = await asyncio.wait_for(
+            asyncio.gather(*(connection.call_tool("server_pid", {}) for _ in range(4))),
+            timeout=60.0,
+        )
+        replacements = _started_pids(tmp_path) - {crashed}
+        assert len(replacements) == 1
+        assert {int(answer) for answer in answers} == replacements
+    finally:
+        await connection.close()
+    assert _live_pids(tmp_path) == set()
+
+
+@pytest.mark.asyncio
+async def test_call_restarts_server_that_exited_while_idle(tmp_path: Path) -> None:
+    """The next call after an idle exit starts a replacement instead of failing for good."""
+    connection = McpServerConnection(config=_faulty_server_config(tmp_path))
+    await connection.connect()
+    try:
+        session = connection._session
+        assert session is not None
+        crashed = int(await connection.call_tool("server_pid", {}))
+        os.kill(crashed, signal.SIGKILL)
+
+        # The closed write stream is how an idle session shows the exit reached it.
+        await poll_until_async(
+            lambda: session._write_stream.statistics().open_send_streams == 0, timeout_s=30.0
+        )
+        replacement = int(await connection.call_tool("server_pid", {}))
+        assert replacement in _live_pids(tmp_path) - {crashed}
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_call_recovers_after_outage_outlasts_reconnect_retries(tmp_path: Path) -> None:
+    """Exhausting the retries fails that call only; a later call reconnects."""
+    connection = McpServerConnection(config=_faulty_server_config(tmp_path))
+    await connection.connect()
+    try:
+        crashed = int(await connection.call_tool("server_pid", {}))
+        (tmp_path / "down").touch()
+        os.kill(crashed, signal.SIGKILL)
+        with pytest.raises(Exception) as outage:
+            await connection.call_tool("server_pid", {})
+        assert _is_connection_error(outage.value)
+        # Both retries tried to start a replacement rather than giving up on the first.
+        assert len(_started_pids(tmp_path) - {crashed}) == 2
+
+        (tmp_path / "down").unlink()
+        recovered = int(await connection.call_tool("server_pid", {}))
+        assert recovered in _live_pids(tmp_path) - {crashed}
+    finally:
+        await connection.close()
