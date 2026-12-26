@@ -12212,6 +12212,8 @@ async def _relay_runner_stream(
             ),
         )
 
+    # Shared across attempts: the turn's ids outlive a dropped connection.
+    conversation_events = ConversationEventAccumulator()
     while True:
         started = loop.time()
         try:
@@ -12220,6 +12222,7 @@ async def _relay_runner_stream(
                 runner_client,
                 conversation_store,
                 ready,
+                conversation_events=conversation_events,
                 runner_id=runner_id,
                 on_stream_ready=_on_stream_ready,
             )
@@ -12519,6 +12522,30 @@ def _runner_sse_frames(chunk: str, fragments: list[str]) -> Iterator[str]:
         fragments.append(chunk[start:])
 
 
+async def _flush_relay_text_on_transport_loss(
+    conversation_store: ConversationStore,
+    session_id: str,
+    conversation_events: ConversationEventAccumulator,
+) -> None:
+    """Persist streamed text before a lost connection discards its replay."""
+    if not conversation_events.text:
+        return
+    deny_reason = _llm_response_denied_turns.pop(session_id, None)
+    await _flush_relay_text(
+        conversation_store,
+        session_id,
+        conversation_events.text,
+        conversation_events.response_id,
+        conversation_events.model_id,
+        deny_reason=deny_reason,
+        evaluate_response_phase=deny_reason is None,
+        turn_final=False,
+    )
+    # A failed append keeps the text for retry, so keep its deny marker too.
+    if deny_reason is not None and conversation_events.text:
+        _llm_response_denied_turns[session_id] = deny_reason
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -12527,6 +12554,7 @@ async def _relay_runner_stream_once(
     *,
     runner_id: str | None = None,
     on_stream_ready: Callable[[], None] | None = None,
+    conversation_events: ConversationEventAccumulator | None = None,
 ) -> None:
     """
     Subscribe to the runner's SSE stream and relay events locally.
@@ -12558,8 +12586,11 @@ async def _relay_runner_stream_once(
     :param on_stream_ready: Optional callback after this attempt's first
         ``session.heartbeat``. The supervisor uses it for one recovery row;
         it is synchronous and does not create a helper task.
+    :param conversation_events: The supervisor's accumulator, so a retried
+        attempt keeps the turn's response id, model and tool pairing.
     """
-    conversation_events = ConversationEventAccumulator()
+    if conversation_events is None:
+        conversation_events = ConversationEventAccumulator()
     turn_last_item_id: str | None = None
     pending_subagent_return_id: str | None = None
     pending_subagent_return_status = "completed"
@@ -13436,6 +13467,9 @@ async def _relay_runner_stream_once(
                     session_stream.publish(session_id, event)
 
             # Treat a bare EOF without ``[DONE]`` as a tunnel drop.
+            await _flush_relay_text_on_transport_loss(
+                conversation_store, session_id, conversation_events
+            )
             # Route it through the existing bounded recovery path.
             raise _RelayTransportLost(
                 intentional=(
@@ -13461,6 +13495,9 @@ async def _relay_runner_stream_once(
         # treat the same as HTTPError. The finally below consumes the
         # intentional-stop marker, so snapshot it now for the supervisor's
         # retry-vs-quiet-exit decision.
+        await _flush_relay_text_on_transport_loss(
+            conversation_store, session_id, conversation_events
+        )
         raise _RelayTransportLost(
             intentional=(
                 runner_id is not None and _intentional_stop_sessions.get(session_id) == runner_id

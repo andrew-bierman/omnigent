@@ -7,10 +7,17 @@ import uuid
 from dataclasses import dataclass, field
 
 import pytest
+from fastapi import HTTPException
 
 from omnigent.db.db_models import workspace_scope
-from omnigent.host.frames import CAP_CODEX_PLAN_AT_LAUNCH, CAP_CODEX_SIDE_CHAT, HostHelloFrame
+from omnigent.host.frames import (
+    CAP_CODEX_PLAN_AT_LAUNCH,
+    CAP_CODEX_SIDE_CHAT,
+    HostHelloFrame,
+    HostStoreSecretFrame,
+)
 from omnigent.server.host_registry import HostRegistry, RunnerExitReports
+from omnigent.server.routes import hosts
 
 
 @dataclass
@@ -769,3 +776,59 @@ async def test_registration_signal_ignores_other_hosts() -> None:
         await asyncio.sleep(0)
         assert not registered.is_set()
     assert registry._registration_waiters == {}
+
+
+@pytest.mark.parametrize("retire", ["deregister", "replace"])
+async def test_lost_host_fails_pending_harness_setup_requests(retire: str) -> None:
+    """Install and credential requests fail at once instead of waiting out their timeout."""
+    registry = HostRegistry()
+    conn = registry.register("host_setup", FakeWebSocket(), _make_hello(), owner="bob")
+    loop = asyncio.get_running_loop()
+    futures = []
+    for pending in (
+        conn.pending_installs,
+        conn.pending_secret_writes,
+        conn.pending_credential_detects,
+    ):
+        future = loop.create_future()
+        pending["request"] = future
+        futures.append(future)
+
+    if retire == "deregister":
+        registry.deregister(conn.host_id)
+    else:
+        registry.register("host_setup", FakeWebSocket(), _make_hello(), owner="bob")
+
+    for future in futures:
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(future, timeout=1)
+
+
+@pytest.mark.parametrize("request_kind", ["install", "store_secret", "detect_credentials"])
+async def test_harness_setup_request_reports_a_lost_host_as_bad_gateway(
+    request_kind: str,
+) -> None:
+    registry = HostRegistry()
+    conn = registry.register("host_setup", FakeWebSocket(), _make_hello(), owner="bob")
+    if request_kind == "install":
+        call = hosts._proxy_install_harness(
+            host_registry=registry, host_conn=conn, harness="claude"
+        )
+    elif request_kind == "store_secret":
+        call = hosts._proxy_store_secret(
+            host_registry=registry,
+            host_conn=conn,
+            frame=HostStoreSecretFrame(
+                request_id="req", harness="claude", kind="key", secret_value="placeholder"
+            ),
+        )
+    else:
+        call = hosts._proxy_detect_credentials(host_registry=registry, host_conn=conn)
+    request = asyncio.create_task(call)
+    await asyncio.sleep(0)
+
+    registry.deregister(conn.host_id)
+
+    with pytest.raises(HTTPException) as raised:
+        await asyncio.wait_for(request, timeout=1)
+    assert raised.value.status_code == 502

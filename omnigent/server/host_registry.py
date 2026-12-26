@@ -244,6 +244,16 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
         _fail_pending_inventory(pending, conn.host_id)
 
 
+def _fail_pending_harness_setup(conn: HostConnection) -> None:
+    """Wake install/secret/credential waiters when their tunnel disappears."""
+    for pending in (
+        conn.pending_installs,
+        conn.pending_secret_writes,
+        conn.pending_credential_detects,
+    ):
+        _fail_pending_inventory(pending, conn.host_id)
+
+
 def _fail_pending_chrome_profile_rpcs(conn: HostConnection) -> None:
     """Wake Chrome browser setup and reset route waiters when their tunnel disappears."""
     for pending in (
@@ -929,6 +939,7 @@ class HostRegistry:
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
                 _fail_pending_harness_rpcs(old)
+                _fail_pending_harness_setup(old)
                 _fail_pending_chrome_profile_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
@@ -1016,6 +1027,7 @@ class HostRegistry:
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)
         _fail_pending_harness_rpcs(removed)
+        _fail_pending_harness_setup(removed)
         _fail_pending_chrome_profile_rpcs(removed)
         return True
 

@@ -5885,3 +5885,68 @@ async def test_stop_waits_for_a_dispatching_sdk_control_and_interrupts_its_turn(
                     stop_task.cancel()
                 await asyncio.gather(stop_task, return_exceptions=True)
             app.state.session_compact_pending.discard(sid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abandon", ["cancel", "delete"])
+@pytest.mark.parametrize("queued_type", ["message", "compact"])
+async def test_abandoned_queued_input_does_not_wedge_the_ingest_gate(
+    monkeypatch: pytest.MonkeyPatch, queued_type: str, abandon: str
+) -> None:
+    """An input cancelled, or whose session is deleted, while queued stops waiting."""
+    from omnigent.runner import app as runner_app
+
+    sdk_spec = _harness_spec("claude-sdk")
+    sdk_spec.executor.model = "claude-test"
+    app, _pm = await _build_app_for_spec(sdk_spec)
+    sid = "f5b4cad6e7f38d9e1f2a3b4c53647567"
+    ingest_held, release_ingest = asyncio.Event(), asyncio.Event()
+    resolve_content = runner_app._resolve_forwarded_message_content
+
+    async def held_ingest(*args: Any, **kwargs: Any) -> Any:
+        if not ingest_held.is_set():
+            ingest_held.set()
+            await release_ingest.wait()
+        return await resolve_content(*args, **kwargs)
+
+    monkeypatch.setattr(runner_app, "_resolve_forwarded_message_content", held_ingest)
+    message = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "next"}],
+    }
+    queued_body = message if queued_type == "message" else {"type": "compact"}
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        ahead = asyncio.create_task(client.post(f"/v1/sessions/{sid}/events", json=message))
+        await asyncio.wait_for(ingest_held.wait(), timeout=5)
+        queued = asyncio.create_task(client.post(f"/v1/sessions/{sid}/events", json=queued_body))
+        for _ in range(20):  # Let it take its place in line.
+            await asyncio.sleep(0)  # custom-lint: disable=sleep-then-assert -- queue it
+        assert not queued.done()
+
+        if abandon == "delete":
+            deleted = await client.delete(f"/v1/sessions/{sid}")
+            assert deleted.status_code == 200, deleted.text
+            resp = await asyncio.wait_for(queued, timeout=5)
+            assert resp.status_code == 410, resp.text
+            release_ingest.set()
+            await asyncio.wait_for(ahead, timeout=5)
+            return
+
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        release_ingest.set()
+        assert (await asyncio.wait_for(ahead, timeout=5)).status_code < 300
+        followed = await asyncio.wait_for(
+            client.post(f"/v1/sessions/{sid}/events", json=message), timeout=5
+        )
+        assert followed.status_code < 300, followed.text
+        turn = app.state.active_turns.get(sid)
+        if turn is not None:
+            await asyncio.wait_for(asyncio.shield(turn), timeout=5)

@@ -923,3 +923,55 @@ def test_strip_mcp_tool_prefix_preserves_bare_double_underscore() -> None:
     assert _strip_mcp_tool_prefix("bare_name") == "bare_name"
     # Looks-like-prefix but only two parts: preserved.
     assert _strip_mcp_tool_prefix("mcp__missing_third") == "mcp__missing_third"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry_point", ["schemas_for", "call_tool"])
+async def test_cancelling_one_caller_keeps_the_pooled_connect_for_the_others(
+    monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    """A deleted session's cancelled request must not fail another session's."""
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    class _SlowConn:
+        def __init__(self, *, config: MCPServerConfig, cwd: Any = None, **_kwargs: Any) -> None:
+            pass
+
+        async def connect(self) -> list[McpToolDef]:
+            started.set()
+            await finish.wait()
+            return [_make_tool_def("run")]
+
+        async def close(self) -> None:
+            pass
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
+            return "ok"
+
+    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _SlowConn)
+    spec = _make_spec(_make_config("shared"))
+    manager = RunnerMcpManager()
+
+    def use() -> Any:
+        if entry_point == "schemas_for":
+            return manager.schemas_for(spec)
+        return manager.call_tool(spec, "shared__run", {})
+
+    cancelled = asyncio.create_task(use())
+    survivor = asyncio.create_task(use())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        for _ in range(5):  # Let both callers reach the shared connect.
+            await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        finish.set()
+        result = await asyncio.wait_for(survivor, timeout=5)
+        if entry_point == "schemas_for":
+            assert result.tool_names == {"shared__run"}
+        else:
+            assert result == "ok"
+    finally:
+        await manager.shutdown()

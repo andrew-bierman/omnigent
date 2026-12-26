@@ -651,7 +651,8 @@ class RunnerMcpManager:
         try:
             if connect_tasks:
                 try:
-                    await asyncio.gather(*connect_tasks.values())
+                    # Connects are pooled: a cancelled caller must not cancel them.
+                    await asyncio.gather(*map(asyncio.shield, connect_tasks.values()))
                 except Exception:
                     _logger.exception(
                         "runner mcp connect task raised; surfacing partial results",
@@ -725,7 +726,7 @@ class RunnerMcpManager:
                     connect_task = self._ensure_connect_task(ref.entry, entry.spec_hash)
 
                 if connect_task is not None:
-                    await connect_task
+                    await asyncio.shield(connect_task)
                 if (
                     ref.entry.error is None
                     and ref.entry.connection is not None

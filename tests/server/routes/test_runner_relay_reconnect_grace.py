@@ -340,3 +340,53 @@ async def test_an_unrecovered_stream_still_exhausts_its_grace(
         orchestration._session_status_cache.pop(session_id, None)
         orchestration._session_active_response_cache.pop(session_id, None)
         session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
+async def test_text_streamed_before_a_transport_drop_is_persisted(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reconnect mid-turn keeps the text already streamed, under the same turn."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    orchestration._session_status_cache.pop(session_id, None)
+    heartbeat = b'data: {"type":"session.heartbeat"}\n\n'
+    attempts = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        del request
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            frames = (
+                heartbeat,
+                b'data: {"type":"response.in_progress",'
+                b'"response":{"id":"resp_1","model":"m"}}\n\n',
+                b'data: {"type":"response.output_text.delta","delta":"first half. "}\n\n',
+            )
+        else:
+            frames = (
+                heartbeat,
+                b'data: {"type":"response.output_text.delta","delta":"second half."}\n\n',
+                b'data: {"type":"response.completed","response":{"id":"resp_1","model":"m"}}\n\n',
+                b"data: [DONE]\n\n",
+            )
+        return httpx.Response(200, stream=_NaturalEofStream(*frames))
+
+    monkeypatch.setattr(orchestration, "_RELAY_RETRY_INTERVAL_S", 0.0)
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://runner", transport=httpx.MockTransport(respond)
+        ) as client:
+            await asyncio.wait_for(
+                orchestration._relay_runner_stream(session_id, client, store), timeout=10
+            )
+        messages = store.list_items(session_id, type="message").data
+        assert [(m.response_id, m.data.content[0]["text"]) for m in messages] == [
+            ("resp_1", "first half. "),
+            ("resp_1", "second half."),
+        ]
+    finally:
+        orchestration._session_status_cache.pop(session_id, None)
+        orchestration._session_active_response_cache.pop(session_id, None)
+        session_stream.close(session_id)
