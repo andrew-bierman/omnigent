@@ -313,5 +313,8 @@ def rate_limit_close_hint(reason: str | None) -> tuple[bool, float | None]:
     hint = payload.get("retry_after_s")
     if isinstance(hint, bool) or not isinstance(hint, (int, float)):
         return True, None
-    delay = float(hint)
+    try:
+        delay = float(hint)
+    except OverflowError:  # an integer literal beyond float range
+        return True, None
     return True, (delay if math.isfinite(delay) and delay > 0 else None)

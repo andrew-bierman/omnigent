@@ -99,6 +99,11 @@ def test_transport_failure_retry_uses_jitter(monkeypatch: pytest.MonkeyPatch) ->
         pytest.param('{"retry_after_s":0}', (True, None), id="zero"),
         pytest.param('{"retry_after_s":true}', (True, None), id="bool"),
         pytest.param('{"code":"rate_limited","retry_after_s":"5"}', (True, None), id="string"),
+        pytest.param(
+            '{"code":"rate_limited","retry_after_s":' + "9" * 400 + "}",
+            (True, None),
+            id="int-beyond-float-range",
+        ),
         pytest.param('{"code":"other"}', (False, None), id="other-code"),
         pytest.param("[5]", (False, None), id="not-an-object"),
         pytest.param("hello timeout", (False, None), id="plain-text"),
