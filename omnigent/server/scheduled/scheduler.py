@@ -84,7 +84,6 @@ class _Job:
     next_run_epoch: float | None = None
     timer: Any = None
     armed_capped: bool = False
-    running: bool = False  # Drop overlapping on_fire callbacks.
 
 
 def _resolve_tz(name: str | None) -> ZoneInfo:
@@ -136,6 +135,8 @@ class ScheduledTaskScheduler:
         self._schedule_call = schedule_call or _default_schedule_call
         self._cancel_call = cancel_call or _default_cancel_call
         self._jobs: dict[_JobKey, _Job] = {}
+        # Keyed by task, not job, so a job replaced mid-fire still blocks overlap.
+        self._running: set[_JobKey] = set()
         self._started = False
         self._startup_changes: set[str] | None = None
 
@@ -355,7 +356,8 @@ class ScheduledTaskScheduler:
 
         :returns: ``True`` if ``on_fire`` was invoked, ``False`` if skipped.
         """
-        if job.running:
+        key = (job.workspace_id, job.task_id)
+        if key in self._running:
             _logger.debug("scheduler: task %s still running, skipping tick", job.task_id)
             return False
         now_epoch = self._now()
@@ -368,10 +370,9 @@ class ScheduledTaskScheduler:
             if self._on_missed is not None:
                 await self._report_missed(job, int(now_epoch))
             return False
-        job.running = True
+        self._running.add(key)
         try:
             keep_registered = await self._on_fire(job.workspace_id, job.task_id)
-            key = (job.workspace_id, job.task_id)
             if keep_registered is False and self._jobs.get(key) is job:
                 self._jobs.pop(key)
                 if job.timer is not None:
@@ -381,7 +382,7 @@ class ScheduledTaskScheduler:
             _logger.exception("scheduler: on_fire for task %s failed", job.task_id)
             return False
         finally:
-            job.running = False
+            self._running.discard(key)
 
 
 # Strong references to in-flight fire coroutines. ``loop.create_task`` only

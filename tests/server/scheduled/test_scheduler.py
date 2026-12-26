@@ -287,6 +287,34 @@ async def test_overlapping_fire_is_skipped() -> None:
     await first
 
 
+async def test_overlapping_fire_is_skipped_after_task_update() -> None:
+    # Editing a task mid-fire replaces its job; the in-flight fire must still
+    # block an overlapping tick on the replacement.
+    gate = asyncio.Event()
+    calls: list[tuple[int, str]] = []
+
+    async def slow_on_fire(workspace_id: int, task_id: str) -> None:
+        calls.append((workspace_id, task_id))
+        if len(calls) == 1:
+            await gate.wait()
+
+    task = _task("a")
+    scheduler, _clock, seam, _fired = _make([task], on_fire=slow_on_fire)
+    await scheduler.start()
+
+    first = asyncio.create_task(_fire_timer(seam.live()[-1]))
+    await asyncio.sleep(0)  # slow_on_fire is now running
+
+    scheduler.update(replace(task, rrule="FREQ=MINUTELY;INTERVAL=30"))
+    assert await scheduler.fire("a") is False
+    assert calls == [(0, "a")]
+
+    gate.set()
+    await first
+    # Once the first fire ends, the replacement job may fire again.
+    assert await scheduler.fire("a") is True
+
+
 # ── misfire grace ────────────────────────────────────────────────────────────
 
 

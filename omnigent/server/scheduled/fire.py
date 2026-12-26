@@ -296,7 +296,7 @@ _DEFAULT_WORKSPACE = "~"
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _PENDING_FIRES: set[asyncio.Task[None]] = set()
 
-# Fire path overlap guard keyed by tenant + task. The scheduler's job.running
+# Fire path overlap guard keyed by tenant + task. The scheduler's running set
 # only covers its short on_fire callback; this covers the background
 # create/grant/dispatch work that continues after on_fire returns. A managed
 # fire releases it once its prompt is saved and its launch has started.
