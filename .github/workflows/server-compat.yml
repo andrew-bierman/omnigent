@@ -78,6 +78,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
           sparse-checkout: .github/scripts/ci
           persist-credentials: false
       - name: Resolve latest final tag
@@ -86,17 +87,19 @@ jobs:
         run: |
           # Latest final (non-prerelease) tag by version sort.
           tag=$(git tag --sort=-v:refname \
-            | grep -viE '(^|[^a-z])(rc|dev|pre)[0-9]' \
+            | { grep -viE '(^|[^a-z])(rc|dev|pre)[0-9]' || true; } \
             | head -1)
           if [ -z "$tag" ]; then
-            echo "No stable release tag found" >&2; exit 1
+            echo "No stable release tag found; skipping compat smoke jobs" >&2
+          else
+            echo "Resolved latest stable tag: $tag" >&2
           fi
           echo "latest_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "Resolved latest stable tag: $tag" >&2
 
   compat-smoke-config1:
     name: "Compat smoke – Config 1 (new server / old runner ${{ needs.resolve-latest.outputs.latest_tag }})"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -104,6 +107,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
       - name: Run compat smoke (Config 1)
         uses: ./.github/actions/compat-smoke-run
         with:
@@ -113,6 +117,7 @@ jobs:
   compat-smoke-config2:
     name: "Compat smoke – Config 2 (new runner / old server ${{ needs.resolve-latest.outputs.latest_tag }})"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -120,6 +125,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
       - name: Run compat smoke (Config 2)
         uses: ./.github/actions/compat-smoke-run
         with:
@@ -129,6 +135,7 @@ jobs:
   compat-smoke-ui-config-a:
     name: "Compat smoke – UI Config A (new SPA / old server ${{ needs.resolve-latest.outputs.latest_tag }})"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -136,6 +143,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
       - name: Run UI compat smoke (Config A)
         uses: ./.github/actions/compat-smoke-ui-run
         with:
@@ -145,6 +153,7 @@ jobs:
   compat-smoke-ui-config-b:
     name: "Compat smoke – UI Config B (old SPA ${{ needs.resolve-latest.outputs.latest_tag }} / new server)"
     needs: resolve-latest
+    if: needs.resolve-latest.outputs.latest_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -152,6 +161,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          fetch-tags: true
       - name: Run UI compat smoke (Config B)
         uses: ./.github/actions/compat-smoke-ui-run
         with:
