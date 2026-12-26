@@ -29,11 +29,14 @@ class DaemonRecord:
     :param pid: Spawned process id.
     :param log_path: Absolute path to the daemon's combined stdout/stderr log.
     :param started_at: Unix epoch seconds when the daemon was spawned.
+    :param create_time: OS start stamp that tells the daemon from a later process
+        with the same PID; ``None`` when unknown.
     """
 
     pid: int
     log_path: str
     started_at: int
+    create_time: float | None = None
 
 
 class IntegrationDaemon:
@@ -63,9 +66,13 @@ class IntegrationDaemon:
             pid = int(raw["pid"])
             log_path = str(raw["log_path"])
             started_at = int(raw["started_at"])
+            stamp = raw.get("create_time")
+            create_time = float(stamp) if stamp is not None else None
         except (KeyError, TypeError, ValueError):
             return None
-        return DaemonRecord(pid=pid, log_path=log_path, started_at=started_at)
+        return DaemonRecord(
+            pid=pid, log_path=log_path, started_at=started_at, create_time=create_time
+        )
 
     def _write_record(self, record: DaemonRecord) -> None:
         self._record_path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,6 +82,7 @@ class IntegrationDaemon:
                     "pid": record.pid,
                     "log_path": record.log_path,
                     "started_at": record.started_at,
+                    "create_time": record.create_time,
                 }
             )
         )
@@ -87,18 +95,17 @@ class IntegrationDaemon:
     @staticmethod
     def _pid_alive(pid: int) -> bool:
         """Whether *pid* names a live process (best-effort, POSIX/Windows)."""
-        if pid <= 0:
+        return _proc.process_alive(pid)
+
+    def _record_alive(self, record: DaemonRecord) -> bool:
+        """Whether *record*'s own process is alive, not one that reused its PID."""
+        if not self._pid_alive(record.pid):
             return False
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            # Exists but owned by another user — still "alive" for our purposes.
-            return True
-        except OSError:
-            return False
-        return True
+        # Records written before create_time existed can only be checked by PID.
+        return (
+            record.create_time is None
+            or _proc.process_create_time(record.pid) == record.create_time
+        )
 
     def running_record(self) -> DaemonRecord | None:
         """Return the record only if its process is actually alive.
@@ -109,7 +116,7 @@ class IntegrationDaemon:
         record = self.read_record()
         if record is None:
             return None
-        if not self._pid_alive(record.pid):
+        if not self._record_alive(record):
             self._clear_record()
             return None
         return record
@@ -125,18 +132,16 @@ class IntegrationDaemon:
         """
         deadline = time.time() + grace_seconds
         while True:
-            if not self._pid_alive(record.pid):
+            if not self._record_alive(record):
                 self._clear_record()
                 return False
             if time.time() >= deadline:
                 return True
             time.sleep(0.1)
 
-    def read_log_tail(self, max_lines: int = 20) -> str:
-        """Return the last ``max_lines`` of the daemon's log (best-effort)."""
-        record = self.read_record()
-        if record is None:
-            return ""
+    @staticmethod
+    def read_log_tail(record: DaemonRecord, max_lines: int = 20) -> str:
+        """Return the last ``max_lines`` of *record*'s log (best-effort)."""
         try:
             lines = Path(record.log_path).read_text(errors="replace").splitlines()
         except OSError:
@@ -183,7 +188,12 @@ class IntegrationDaemon:
                 )
         finally:
             log_fh.close()
-        record = DaemonRecord(pid=proc.pid, log_path=str(log_path), started_at=int(time.time()))
+        record = DaemonRecord(
+            pid=proc.pid,
+            log_path=str(log_path),
+            started_at=int(time.time()),
+            create_time=_proc.process_create_time(proc.pid),
+        )
         self._write_record(record)
         return record
 
@@ -202,10 +212,10 @@ class IntegrationDaemon:
         self._signal(record.pid, signal.SIGTERM)
         deadline = time.time() + grace_seconds
         while time.time() < deadline:
-            if not self._pid_alive(record.pid):
+            if not self._record_alive(record):
                 break
             time.sleep(0.1)
-        if self._pid_alive(record.pid):
+        if self._record_alive(record):
             self._signal(record.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         self._clear_record()
         return record

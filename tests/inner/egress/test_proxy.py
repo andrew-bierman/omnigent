@@ -62,6 +62,22 @@ def ca_paths(tmp_path: Path) -> tuple[Path, Path, Path]:
     return cert_path, key_path, bundle_path
 
 
+def test_proxy_trusts_every_certificate_in_a_bundle_with_non_ascii_comments(
+    ca_paths: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    """Some Linux distributions name each authority in its own language."""
+    cert_path, key_path, _ = ca_paths
+    other_cert, _ = ensure_ca(cache_dir=tmp_path / "other")
+    bundle = tmp_path / "system.pem"
+    bundle.write_bytes(
+        "# Főtanúsítvány\n".encode() + cert_path.read_bytes() + other_cert.read_bytes()
+    )
+
+    proxy = EgressProxy([], cert_path, key_path, upstream_ca_bundle=bundle)
+
+    assert len(proxy._upstream_ssl_ctx.get_ca_certs()) == 2
+
+
 @pytest.mark.parametrize("missing_h2", [False, True])
 def test_terminal_and_egress_import_without_loading_h2(missing_h2: bool) -> None:
     script = """
@@ -2481,7 +2497,7 @@ def _tunnel_get_through_proxy(
     """
     import http.client
 
-    ctx = ssl.create_default_context(cadata=ca_bundle_pem)
+    ctx = ssl.create_default_context(cadata=ca_bundle_pem.encode("ascii", "ignore").decode())
     conn = http.client.HTTPSConnection("127.0.0.1", proxy_port, context=ctx, timeout=10)
     try:
         conn.set_tunnel(host, 443)

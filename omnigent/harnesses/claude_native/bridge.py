@@ -108,6 +108,7 @@ from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_serialization import (
+    UnsendableJsonError,
     json_value_is_unencodable,
     json_value_transport_safe,
 )
@@ -1129,6 +1130,12 @@ class ClaudeTranscriptItem:
 
     transcript_path: str | None = field(default=None, compare=False)
     transcript_offset: int | None = field(default=None, compare=False)
+
+    def __post_init__(self) -> None:
+        # Output cut inside an emoji leaves half of a surrogate pair, which
+        # fails every UTF-8 encode on the way to the server.
+        with contextlib.suppress(UnsendableJsonError):
+            object.__setattr__(self, "data", json_value_transport_safe(self.data))
 
 
 @dataclass(frozen=True)

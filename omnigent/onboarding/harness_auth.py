@@ -25,7 +25,10 @@ import logging
 import os
 import shutil
 from collections.abc import Callable
+from pathlib import Path
 from typing import Literal, NamedTuple, Protocol
+
+import yaml
 
 from omnigent.onboarding.configure_models import (
     build_gateway_provider_entry,
@@ -80,28 +83,27 @@ def _config_writer() -> tuple[Callable[[], dict[str, object]], _ConfigSaver]:
     readiness layer reads, without importing the CLI. ``save`` deep-merges the
     ``providers:`` block (adds/updates one entry without dropping siblings),
     matching ``omnigent setup``'s writer.
-    """
-    import yaml
 
+    :raises yaml.YAMLError: The config isn't valid YAML.
+    :raises ValueError: The config isn't a mapping.
+    """
+    from omnigent.config import load_global_config, merge_config_settings, update_global_config
     from omnigent.onboarding.provider_config import _config_path
+
+    # ``load_config`` reads an invalid file as empty; saving over that would drop
+    # every setting in it, so refuse here, before a caller stores a secret.
+    if not isinstance(load_global_config(Path(_config_path())), dict):
+        raise ValueError(f"{_config_path()} isn't a mapping")
 
     def _load() -> dict[str, object]:
         return load_config()
 
     def _save(settings: dict[str, object], *, deep_merge_providers: bool) -> None:
-        path = _config_path()
-        cfg = _load()
-        for key, value in settings.items():
-            if deep_merge_providers and key == "providers" and isinstance(value, dict):
-                existing = cfg.get("providers")
-                merged = dict(existing) if isinstance(existing, dict) else {}
-                merged.update(value)
-                cfg["providers"] = merged
-            else:
-                cfg[key] = value
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
+        deep_merge_keys = ("providers",) if deep_merge_providers else ()
+        update_global_config(
+            lambda cfg: merge_config_settings(cfg, settings, deep_merge_keys=deep_merge_keys),
+            Path(_config_path()),
+        )
 
     return _load, _save
 
@@ -206,6 +208,10 @@ def store_harness_credential(
     # rather than piling up duplicates. Keychain slot == entry name.
     name = family if kind == "key" else f"{family}-gateway"
     try:
+        _load, _save = _config_writer()
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return StoreCredentialResult(False, None, f"could not read provider config: {exc}")
+    try:
         secret_store.store_secret(name, secret.strip())
     except Exception as exc:  # pragma: no cover - keychain/file backend failure
         _logger.debug("store_harness_credential: secret store failed", exc_info=True)
@@ -229,7 +235,6 @@ def store_harness_credential(
             models={family: default_model} if default_model else None,
         )
 
-    _load, _save = _config_writer()
     try:
         # Add/update the one provider entry (deep-merge keeps siblings), then
         # point the family default (and, when needed, Pi's own default) at it.
@@ -360,8 +365,8 @@ def adopt_env_credential(*, family: str, env_var: str) -> StoreCredentialResult:
         api_key_ref=f"env:{env_var.strip()}",
         default_model=None,
     )
-    _load, _save = _config_writer()
     try:
+        _load, _save = _config_writer()
         _save(provider_entry_settings(name, entry, make_default=False), deep_merge_providers=True)
         _pin_defaults_after_write(name, family, _load, _save)
     except Exception as exc:  # pragma: no cover - config write failure

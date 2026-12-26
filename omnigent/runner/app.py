@@ -261,6 +261,7 @@ from omnigent.runner.subagent_work import (
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
     subagent_needs_inbox_wake,
+    undelivered_subagent_dispatch_id,
     unregister_child_session,
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
@@ -1089,6 +1090,10 @@ class _SessionSnapshot:
         envelope's override, for resource launches after reconnect.
     :param parent_owned: ``True`` for a native/ACP transcript mirror, whose
         ``sub_agent_name`` is a display name rather than a declared child.
+    :param title: For sub-agent sessions, ``"{agent}:{instance}"``, e.g.
+        ``"reviewer:auth-review"``. ``None`` when the source omits it.
+    :param undelivered_dispatch_id: Dispatch stamped on this child whose result
+        the parent has not drained, e.g. ``"subagent_a1b2c3d4e5f6"``.
     """
 
     ok: bool
@@ -1103,6 +1108,8 @@ class _SessionSnapshot:
     harness: str | None = None
     parent_owned: bool = False
     factory_role_automation: bool = False
+    title: str | None = None
+    undelivered_dispatch_id: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2042,6 +2049,8 @@ def create_runner_app(
     ] = {}
     _recovery_turn_ids: dict[str, set[str]] = {}
     _recovery_blocked_sessions: set[str] = set()
+    # Stopped sessions whose next turn has not begun; no child result may wake them.
+    _stopped_sessions: set[str] = set()
     _session_init_envelopes: dict[str, tuple[float, RunnerSessionInitEnvelope]] = {}
     # session_id → canonical reasoning effort, seeded from the session-init
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
@@ -3350,6 +3359,8 @@ def create_runner_app(
             wrapper_label: str | None = None
             harness: str | None = None
             parent_owned = False
+            title: str | None = None
+            undelivered_dispatch_id: str | None = None
             try:
                 resp = await server_client.get(
                     f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
@@ -3375,6 +3386,12 @@ def create_runner_app(
                         agent_name = raw_agent_name
                     wrapper_label = wrapper_label_from_labels(body.get("labels"))
                     parent_owned = is_parent_owned_subagent_labels(body.get("labels"))
+                    raw_title = body.get("title")
+                    if isinstance(raw_title, str) and raw_title:
+                        title = raw_title
+                    undelivered_dispatch_id = undelivered_subagent_dispatch_id(
+                        body.get("labels") or {}
+                    )
                     raw_harness = body.get("harness")
                     if isinstance(raw_harness, str) and raw_harness != "auto":
                         harness = raw_harness
@@ -3393,6 +3410,8 @@ def create_runner_app(
                 harness=harness,
                 parent_owned=parent_owned,
                 factory_role_automation=_factory_role_automation(session_id),
+                title=title,
+                undelivered_dispatch_id=undelivered_dispatch_id,
             )
             if snapshot.ok and snapshot.agent_id is not None:
                 if _session_cache_generation_is_current(session_id, generation):
@@ -3656,6 +3675,7 @@ def create_runner_app(
             harness=snapshot.harness_override,
             parent_owned=is_parent_owned_subagent_labels(snapshot.labels),
             factory_role_automation=factory_role_automation,
+            undelivered_dispatch_id=undelivered_subagent_dispatch_id(snapshot.labels),
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
         _session_workspace_cache[session_id] = snapshot.workspace
@@ -5219,6 +5239,7 @@ def create_runner_app(
         _turn_handoff_state.pop(session_id, None)
         _recovery_turn_ids.pop(session_id, None)
         _recovery_blocked_sessions.discard(session_id)
+        _stopped_sessions.discard(session_id)
         _desync_terminalized.pop(session_id, None)
         _desynced_sessions.discard(session_id)
         _required_terminal_exit_errors.pop(session_id, None)
@@ -5821,6 +5842,7 @@ def create_runner_app(
         :param inputs: Original inputs when the existing queue drain coalesces a batch.
         """
         _active_turns[conv_id] = None
+        _stopped_sessions.discard(conv_id)
         _compaction_stopped_turns.discard(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
@@ -6875,6 +6897,10 @@ def create_runner_app(
     ) -> None:
         inbox = _session_inboxes.get(session_id)
         if inbox is None:
+            return
+        if session_id in _stopped_sessions:
+            # A wake would start the session again; its next turn picks the result up.
+            _stranded_wake_parents.add(session_id)
             return
         if session_id in _subagent_wake_pending:
             return
@@ -10361,6 +10387,9 @@ def create_runner_app(
             delivery_ack: _SubagentDeliveryAck | None = None
             recovered_entry: _SubagentWorkEntry | None = None
             terminal_status = None
+            if status == "running":
+                # A prompt typed in the terminal starts a turn without a message event.
+                _stopped_sessions.discard(conversation_id)
             if status in ("idle", "failed"):
                 recovered_entry = get_subagent_work(conversation_id)
                 turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
@@ -10541,6 +10570,12 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "stop_session":
+
+            def _stop_not_confirmed(response: Response) -> Response:
+                _stopped_sessions.discard(conversation_id)
+                return response
+
+            _stopped_sessions.add(conversation_id)
             with _interrupting_compaction(conversation_id):
                 await _cancel_session_compaction(conversation_id)
                 _recovery_blocked_sessions.add(conversation_id)
@@ -10570,16 +10605,20 @@ def create_runner_app(
                         had_live_turn=_had_live_turn,
                         epoch=_interrupt_epoch,
                     )
+                if _stop_resp.status_code >= 400:
+                    return _stop_not_confirmed(_stop_resp)
                 return _stop_resp
             if _harness == "antigravity-native" and (
                 not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
             ):
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "error": "antigravity_native_interrupt_failed",
-                        "detail": "The original turn was not confirmed stopped.",
-                    },
+                return _stop_not_confirmed(
+                    JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "antigravity_native_interrupt_failed",
+                            "detail": "The original turn was not confirmed stopped.",
+                        },
+                    )
                 )
             if _harness != "antigravity-native":
                 _had_live_turn = _has_live_turn(conversation_id)
@@ -10589,14 +10628,16 @@ def create_runner_app(
                 require_stop_confirmation=_harness == "antigravity-native",
             )
             if _cancel_response is not None:
-                return _cancel_response
+                return _stop_not_confirmed(_cancel_response)
             if _harness == "antigravity-native":
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "error": "antigravity_native_interrupt_failed",
-                        "detail": "agy's turn was not confirmed stopped.",
-                    },
+                return _stop_not_confirmed(
+                    JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "antigravity_native_interrupt_failed",
+                            "detail": "agy's turn was not confirmed stopped.",
+                        },
+                    )
                 )
             if not _had_live_turn:
                 _settle_stop_without_turn(conversation_id)

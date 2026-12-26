@@ -582,3 +582,55 @@ def test_explicit_port_servers_run_side_by_side(
     assert not _pidfile_path(home).exists(), (
         "an explicit-port server wrote the canonical pidfile — it must stay dedicated"
     )
+
+
+@pytest.mark.posix_only
+def test_busy_background_server_is_reused_not_doubled(tmp_path: Path) -> None:
+    """A server that misses one health check still owns its database."""
+    env = _isolated_env(tmp_path)
+    command = [sys.executable, "-m", "omnigent.cli", "server", "--background"]
+    log = tmp_path / "start.log"
+    with log.open("wb") as output:
+        subprocess.run(
+            command,
+            env=env,
+            cwd=tmp_path,
+            stdout=output,
+            stderr=output,
+            check=True,
+            timeout=_SERVER_BOOT_TIMEOUT_S,
+        )
+    first = _read_pidfile(_pidfile_path(tmp_path))
+    assert first is not None, _tail(log)
+    pid, port = first
+    current = first
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        second = subprocess.Popen(
+            command, env=env, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        try:
+            # Longer than one health probe, so the command sees the stall.
+            time.sleep(6.0)
+        finally:
+            os.kill(pid, signal.SIGCONT)
+        output_text, _ = second.communicate(timeout=_SERVER_BOOT_TIMEOUT_S)
+
+        current = _read_pidfile(_pidfile_path(tmp_path)) or first
+        assert second.returncode == 0, output_text.decode(errors="replace")
+        assert current == (pid, port)
+        assert _health_ok(port)
+        subprocess.run(
+            [sys.executable, "-m", "omnigent.cli", "server", "stop"],
+            env=env,
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            timeout=_SERVER_BOOT_TIMEOUT_S,
+        )
+        assert not _pid_alive(pid)
+    finally:
+        for server_pid in {pid, current[0]}:
+            with contextlib.suppress(OSError):
+                os.kill(server_pid, signal.SIGTERM)
+            _reap_pid(server_pid, timeout=10.0)

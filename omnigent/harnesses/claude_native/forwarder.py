@@ -111,6 +111,7 @@ from omnigent.session_event_batch import (
     encode_session_event_batch,
 )
 from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
+from omnigent.util.json_serialization import json_value_transport_safe
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -2380,7 +2381,7 @@ async def _post_external_subagent_start(
             "data": {
                 "subagent_id": subagent_id,
                 "agent_type": agent_type,
-                "description": description,
+                "description": json_value_transport_safe(description),
                 **({"tool_use_id": tool_use_id} if tool_use_id is not None else {}),
             },
         },
@@ -7555,7 +7556,7 @@ def _delta_event(delta: ClaudeMessageDelta) -> dict[str, object]:
     return {
         "type": "external_output_text_delta",
         "data": {
-            "delta": delta.delta,
+            "delta": json_value_transport_safe(delta.delta),
             "message_id": delta.message_id,
             "index": delta.index,
             "final": delta.final,

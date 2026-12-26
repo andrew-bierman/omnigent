@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -59,14 +60,16 @@ class _RecoveryHarness:
 
 
 @asynccontextmanager
-async def _recovery_harness(handler: _ResponseHandler) -> AsyncIterator[_RecoveryHarness]:
+async def _recovery_harness(
+    handler: _ResponseHandler, *, session_snapshot: Any = None
+) -> AsyncIterator[_RecoveryHarness]:
     """Keep recovery real while replacing the remote sessions API with HTTP fixtures."""
     app = FastAPI()
     wakes: list[tuple[str, str]] = []
     background_tasks: set[asyncio.Task[Any]] = set()
     recovery_tasks: dict[str, asyncio.Task[None]] = {}
 
-    async def unexpected_snapshot(session_id: str) -> Any:
+    async def unexpected_snapshot(session_id: str, *, fresh: bool = False) -> Any:
         raise AssertionError(f"restart scans must use the sessions API, got {session_id}")
 
     def schedule_wake(entry: subagent_work._SubagentWorkEntry, *, is_rewake: bool = False) -> None:
@@ -81,7 +84,7 @@ async def _recovery_harness(handler: _ResponseHandler) -> AsyncIterator[_Recover
             _background_tasks=background_tasks,
             _schedule_subagent_wake=schedule_wake,
             _session_inboxes=subagent_work._session_inboxes_ref,
-            _session_snapshot=unexpected_snapshot,
+            _session_snapshot=session_snapshot or unexpected_snapshot,
             _session_sub_agent_names={},
             _subagent_recovery_tasks=recovery_tasks,
             server_client=server_client,
@@ -526,3 +529,38 @@ async def test_stale_server_dispatch_cannot_finish_a_newer_waiting_turn() -> Non
         assert entry.status == "waiting"
         assert entry.work_id == "dispatch-newer"
         assert entry.output is None
+
+
+@pytest.mark.parametrize("refresh_ok", [True, False])
+async def test_rebuilt_entry_uses_the_latest_dispatch_not_the_cached_one(refresh_ok: bool) -> None:
+    """A later dispatch can reach a child whose session was already cached here."""
+    cached = SimpleNamespace(
+        ok=True,
+        parent_session_id=_PARENT,
+        sub_agent_name="reviewer",
+        agent_name=None,
+        wrapper_label=None,
+        title=None,
+        undelivered_dispatch_id="subagent_earlier",
+    )
+    current = SimpleNamespace(
+        **{
+            **vars(cached),
+            "ok": refresh_ok,
+            "title": "reviewer:auth-review",
+            "undelivered_dispatch_id": _DISPATCH,
+        }
+    )
+
+    async def snapshot(session_id: str, *, fresh: bool = False) -> Any:
+        assert session_id == _CHILD
+        return current if fresh else cached
+
+    async with _recovery_harness(
+        lambda request: httpx.Response(500), session_snapshot=snapshot
+    ) as harness:
+        entry = await harness.recovery.ensure_subagent_work_entry(_CHILD)
+
+    assert entry is not None
+    expected = ("auth-review", _DISPATCH) if refresh_ok else ("reviewer", "subagent_earlier")
+    assert (entry.title, entry.work_id) == expected

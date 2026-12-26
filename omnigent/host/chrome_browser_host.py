@@ -166,18 +166,18 @@ def _save_host_setting(config_path: Path, key: str, value: object | None) -> Non
     :raises yaml.YAMLError: The file isn't valid YAML.
     :raises ValueError: The file isn't a mapping.
     """
-    from omnigent.config import load_global_config, save_global_config
+    from omnigent.config import update_global_config
 
-    config = load_global_config(config_path)
-    if not isinstance(config, Mapping):
-        raise ValueError("config.yaml isn't a mapping")
-    host_section = config.get("host")
-    updated = dict(host_section) if isinstance(host_section, Mapping) else {}
-    if value is None:
-        updated.pop(key, None)
-    else:
-        updated[key] = value
-    save_global_config({"host": updated}, path=config_path)
+    def update(config: dict[str, object]) -> None:
+        host_section = config.get("host")
+        updated = dict(host_section) if isinstance(host_section, Mapping) else {}
+        if value is None:
+            updated.pop(key, None)
+        else:
+            updated[key] = value
+        config["host"] = updated
+
+    update_global_config(update, config_path)
 
 
 def save_profile_setup(config_path: Path, setting: ChromeBrowserProfileSetup | None) -> None:

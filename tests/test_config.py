@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 
 import pytest
+import yaml
 
 import omnigent.config as _config_module
 from omnigent.config import (
@@ -215,6 +217,66 @@ def test_save_global_config_preserves_unrelated_keys(tmp_path: Path) -> None:
     # The general writer merges rather than truncating: both keys survive.
     assert github_account_preference("/Users/daniel.lok/omnigent", cfg) == "daniellok-db"
     assert load_global_config(cfg).get("default_agent") == "/x/agent.yaml"
+
+
+@pytest.mark.posix_only
+def test_config_saves_keep_a_symlinked_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A config linked from a dotfiles checkout stays linked, with its target updated."""
+    from omnigent.cli import _save_global_config
+    from omnigent.host.identity import reset_host_id
+
+    target = tmp_path / "dotfiles.yaml"
+    target.write_text("model: original\n")
+    target.chmod(0o640)
+    link = tmp_path / "config.yaml"
+    link.symlink_to(target)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+
+    _save_global_config({"model": "changed"})
+    save_global_config({"server": "https://server.example.com"})
+    reset_host_id()
+
+    assert link.is_symlink()
+    assert load_global_config(target).pop("host")
+    saved = load_global_config(target)
+    assert (saved["model"], saved["server"]) == ("changed", "https://server.example.com")
+    assert target.stat().st_mode & 0o777 == 0o640
+
+
+def test_failed_config_save_leaves_the_file_intact(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.cli import _save_global_config, _save_local_config
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".omnigent").mkdir()
+    paths = [tmp_path / "config.yaml", tmp_path / ".omnigent" / "config.yaml"]
+    for path, save in zip(paths, (_save_global_config, _save_local_config), strict=True):
+        path.write_text("model: original\n")
+        with pytest.raises(yaml.YAMLError):
+            save({"model": object()})
+        assert path.read_text() == "model: original\n"
+        assert not list(path.parent.glob("*.tmp"))
+
+
+def test_config_save_rewrites_a_file_that_cannot_be_replaced(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A config bind-mounted as a single file rejects a rename over it."""
+    config = tmp_path / "config.yaml"
+    config.write_text("model: original\n")
+
+    def busy(_source: object, _target: object) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(_config_module.os, "replace", busy)
+    save_global_config({"model": "changed"}, path=config)
+
+    assert load_global_config(config) == {"model": "changed"}
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_save_global_config_respects_config_home(

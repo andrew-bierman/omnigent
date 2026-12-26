@@ -337,8 +337,11 @@ async def test_evicted_unread_completion_does_not_block_later_failure(
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     subagent_work._session_inboxes_ref[parent_session_id] = inbox
 
-    async def _session_snapshot(_session_id: str) -> Any:
+    async def _session_snapshot(_session_id: str, *, fresh: bool = False) -> Any:
         return SimpleNamespace(
+            ok=True,
+            title=None,
+            undelivered_dispatch_id=None,
             parent_session_id=parent_session_id,
             sub_agent_name="researcher",
             agent_name=None,

@@ -588,6 +588,11 @@ def _refresh_locked(server_url: str, normalized: str, timeout: float) -> str | N
         new_refresh = refresh_token
     expires_in = _coerce_expires_in(payload.get("expires_in"))
 
+    current = _load_entry(server_url)
+    if current is None or current.get("refresh_token") != refresh_token:
+        # A login or logout finished during the exchange; its record wins.
+        return load_token(server_url)
+
     user_id = entry.get("user_id")
     store_token(
         server_url,

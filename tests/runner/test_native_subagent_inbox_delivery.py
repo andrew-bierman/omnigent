@@ -480,6 +480,32 @@ async def test_native_completion_recovers_reconnect_wiped_work_entry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("already_drained", [False, True])
+async def test_rebuilt_work_entry_keeps_the_dispatch_the_child_is_stamped_with(
+    _clean_subagent_registry: None, already_drained: bool
+) -> None:
+    """The drain's receipt then matches, so another restart does not redeliver.
+
+    A result with a matching receipt belongs to a later turn, which needs its own id.
+    """
+    labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID}
+    if already_drained:
+        labels[subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY] = DISPATCH_ID
+    child = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
+
+    _http, items = await _post_native_idle(
+        child_body={**child, "title": "reviewer:auth-review", "labels": labels},
+        seed_parent_inbox=True,
+        register_work=False,
+    )
+
+    entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
+    assert entry is not None
+    assert (entry.agent, entry.title) == ("reviewer", "auth-review")
+    assert (items[0]["work_id"] == DISPATCH_ID) is not already_drained
+
+
+@pytest.mark.asyncio
 async def test_sys_session_create_child_without_sub_agent_name_delivers(
     _clean_subagent_registry: None,
 ) -> None:

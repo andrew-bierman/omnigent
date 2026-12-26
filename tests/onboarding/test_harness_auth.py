@@ -292,3 +292,24 @@ def test_detect_adoptable_credentials_reports_isaac_cli(
     assert detected == [ha.DetectedCredential("databricks", "isaac CLI", None)]
     result = ha.adopt_env_credential(family=detected[0].family, env_var="")
     assert result.stored is False
+
+
+@pytest.mark.parametrize("broken", ["server: [unclosed\n", "- not\n- a mapping\n"])
+@pytest.mark.parametrize("action", ["store", "adopt"])
+def test_invalid_config_is_reported_and_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, broken: str, action: str
+) -> None:
+    """A typo in config.yaml must not cost the user every other setting in it."""
+    (tmp_path / "config.yaml").write_text(broken)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "example")
+
+    result = (
+        ha.store_harness_credential(family="anthropic", kind="key", secret="example")
+        if action == "store"
+        else ha.adopt_env_credential(family="anthropic", env_var="ANTHROPIC_API_KEY")
+    )
+
+    assert not result.stored
+    assert "provider config" in (result.reason or "")
+    assert _config_text(tmp_path) == broken
+    assert not (tmp_path / "secrets.json").exists()

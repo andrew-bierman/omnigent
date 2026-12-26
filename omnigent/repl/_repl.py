@@ -76,6 +76,13 @@ from rich.text import Text
 from omnigent.cli_diagnostics import printable
 from omnigent.cli_invocation import cli_invocation
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.inner._proc import (
+    kill_tree,
+    pipe_supervised_command,
+    remember_process_group,
+    spawn_kwargs,
+)
+from omnigent.inner._subprocess_lifecycle import close_subprocess_transport
 from omnigent.remote_launch import (
     REMOTE_LAUNCH_MESSAGE,
     no_online_runner_message,
@@ -9172,11 +9179,12 @@ async def _run_bang_command(
     start = loop.time()
     try:
         proc = await asyncio.create_subprocess_exec(
-            *_bang_shell_argv(cmd),
+            *pipe_supervised_command(*_bang_shell_argv(cmd)),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.DEVNULL,
             cwd=cwd or os.getcwd(),
+            **spawn_kwargs(),
         )
     except OSError as exc:
         host.output(
@@ -9186,13 +9194,22 @@ async def _run_bang_command(
         )
         return f"$ {cmd}\n(command could not be started: {exc})"
 
+    remember_process_group(proc)
     timed_out = False
+    out_b = err_b = b""
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=_BANG_TIMEOUT_S)
     except TimeoutError:
         timed_out = True
-        proc.kill()
-        out_b, err_b = await proc.communicate()
+        kill_tree(proc)
+        # A child that left the process group can still hold the output pipes.
+        with contextlib.suppress(TimeoutError):
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=1.0)
+    except asyncio.CancelledError:
+        kill_tree(proc)
+        raise
+    finally:
+        close_subprocess_transport(proc)
 
     elapsed = loop.time() - start
     stdout = out_b.decode(errors="replace")

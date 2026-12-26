@@ -5766,16 +5766,21 @@ async def test_sys_session_send_blocks_fresh_dispatch_when_harness_cli_missing(
 
 
 @pytest.mark.asyncio
-async def test_sys_session_send_model_rejected_for_existing_child(
+@pytest.mark.parametrize(
+    ("field", "value"), [("model", "claude-opus-4-8"), ("harness", "codex-native")]
+)
+async def test_sys_session_send_create_only_field_rejected_for_existing_child(
     monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
 ) -> None:
     """
-    Passing ``model`` on a continuation send fails loud, sends nothing.
+    ``model`` or ``harness`` on a continuation send fails loud, sends nothing.
 
-    A native child bakes ``--model`` in at terminal launch, so applying
-    a new model to an existing session would be silently ignored. The
-    tool must return an actionable error (continue without ``model`` or
-    close and respawn) instead of continuing on the wrong model.
+    Both are fixed when a child is created, so applying a new one to an
+    existing session would be silently ignored. The tool must return an
+    actionable error (continue without the field or close and respawn)
+    instead of continuing on the wrong model or harness.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     """
@@ -5828,7 +5833,7 @@ async def test_sys_session_send_model_rejected_for_existing_child(
                     {
                         "agent": "worker",
                         "title": "fix-auth",
-                        "args": {"input": "continue", "model": "claude-opus-4-8"},
+                        "args": {"input": "continue", field: value},
                     }
                 ),
                 server_client=server_client,
@@ -5840,6 +5845,7 @@ async def test_sys_session_send_model_rejected_for_existing_child(
             subagent_work._session_inboxes_ref.pop("conv_parent_model_cont", None)
 
     assert output.startswith("Error:"), output
+    assert f"'{field}'" in output
     # The error must name the existing session and the recovery paths.
     assert "conv_existing_model" in output
     assert "sys_session_close" in output

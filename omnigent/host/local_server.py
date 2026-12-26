@@ -543,6 +543,36 @@ def _pid_listens_on_port(pid: int, port: int) -> bool | None:
     )
 
 
+def _await_busy_recorded_server() -> str | None:
+    """Wait for the recorded server when it holds its port but missed a health check.
+
+    A server busy for longer than one probe is still the owner of this data
+    directory, so starting another would put two servers on one database.
+
+    :returns: Its URL once it answers, or ``None`` when no such server runs.
+    :raises LocalServerStartupError: When it stays unresponsive.
+    """
+    existing = _read_local_server_pid_file()
+    if existing is None:
+        return None
+    pid, port = existing
+    deadline = time.monotonic() + _BUSY_SERVER_WAIT_S
+    while (
+        _pid_alive(pid) and _process_uses_local_data_dir(pid) and _pid_listens_on_port(pid, port)
+    ):
+        url = local_server_url_if_healthy()
+        if url is not None:
+            return url
+        if time.monotonic() >= deadline:
+            raise LocalServerStartupError(
+                f"The local Omnigent server (pid {pid}) on port {port} is running but not "
+                "responding, so no second server was started on this data directory. "
+                "Run `omnigent stop` and retry."
+            )
+        time.sleep(_STOP_POLL_INTERVAL_S)
+    return None
+
+
 def _raise_if_recorded_server_unverifiable() -> None:
     """Refuse to start a second server while the recorded one can't be verified.
 
@@ -851,6 +881,9 @@ escalating to SIGKILL.  Must be long enough for the lifespan shutdown
 (harness subprocess cleanup, MCP pool drain) to complete under normal
 conditions."""
 
+_BUSY_SERVER_WAIT_S = 20.0
+"""Seconds to wait for a recorded server that is running but not answering."""
+
 _STOP_POLL_INTERVAL_S = 0.1
 """Polling interval while waiting for the server process to exit."""
 
@@ -1048,7 +1081,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     desired_sig = server_config_signature(two_process=two_process)
     desired_base_path = _resolve_effective_base_path()
     desired_frame_ancestors = _resolve_effective_frame_ancestors()
-    reused = local_server_url_if_healthy()
+    reused = local_server_url_if_healthy() or _await_busy_recorded_server()
     if reused is not None:
         current_sig = _read_local_server_sig()
         reuse_pair = False
