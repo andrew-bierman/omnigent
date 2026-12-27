@@ -91,9 +91,13 @@ def uuid_to_bytes(value: str | uuid.UUID) -> bytes:
     if len(normalized) != _UUID_HEX_LEN:
         raise InvalidUuidError(f"expected a 32-char hex uuid, got {value!r}")
     try:
-        return bytes.fromhex(normalized)
+        decoded = bytes.fromhex(normalized)
     except ValueError as exc:
         raise InvalidUuidError(f"invalid hex uuid: {value!r}") from exc
+    if len(decoded) != _UUID_HEX_LEN // 2:
+        # bytes.fromhex skips whitespace, so padded input decodes short.
+        raise InvalidUuidError(f"invalid hex uuid: {value!r}")
+    return decoded
 
 
 def parse_uuid(value: str | None) -> str | None:

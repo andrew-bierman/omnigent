@@ -30,6 +30,16 @@ class TestUuidToBytes:
         assert uuid_to_bytes(dashed) == bytes.fromhex(_HEX)
         assert parse_uuid(dashed) == _HEX
 
+    @pytest.mark.parametrize("padding", ["  ", "\n\t", " \u000b"])
+    def test_whitespace_inside_32_chars_is_rejected(self, padding: str) -> None:
+        # bytes.fromhex skips whitespace, so 32 chars with padding is < 16 bytes.
+        padded = _HEX[:30] + padding
+        assert len(padded) == 32
+        with pytest.raises(InvalidUuidError):
+            uuid_to_bytes(padded)
+        assert parse_uuid(padded) is None
+        assert normalize_uuid(padded) == padded
+
     @pytest.mark.parametrize(
         "prefix",
         [
