@@ -427,6 +427,36 @@ async def test_call_tool_raises_without_connect() -> None:
         await conn.call_tool("test_tool", {"query": "hi"})
 
 
+@pytest.mark.asyncio()
+async def test_cancelled_connect_tears_down_half_open_transport() -> None:
+    """
+    Cancelling ``connect()`` while the transport is still opening
+    stops the lifecycle task and unwinds what it already opened,
+    instead of leaving an unowned connection running.
+    """
+    opened = asyncio.Event()
+    torn_down: list[bool] = []
+
+    async def open_then_hang(stack: Any) -> tuple[Any, Any]:
+        stack.callback(torn_down.append, True)
+        opened.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    conn = McpServerConnection(config=_make_http_config())
+    with patch.object(McpServerConnection, "_open_transport", side_effect=open_then_hang):
+        connect_task = asyncio.create_task(conn.connect())
+        await asyncio.wait_for(opened.wait(), timeout=5)
+        lifecycle_task = conn._lifecycle_task
+        connect_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await connect_task
+
+    assert lifecycle_task is not None
+    assert lifecycle_task.done()
+    assert torn_down == [True]
+
+
 # ── McpServerConnection.close ────────────────────────────
 
 
