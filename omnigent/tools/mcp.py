@@ -618,7 +618,7 @@ class McpServerConnection:
         self._ready_future = asyncio.get_running_loop().create_future()
         self._close_event = asyncio.Event()
         self._lifecycle_task = asyncio.create_task(self._run_lifecycle())
-        return await self._ready_future
+        return await self._await_ready()
 
     async def call_tool(
         self,
@@ -846,6 +846,19 @@ class McpServerConnection:
                 raise RuntimeError(f"MCP server {self.config.name!r} connection is closed")
             await self._start_lifecycle()
             self._broken_session = None
+
+    async def _await_ready(self) -> list[McpToolDef]:
+        """Wait for the lifecycle task to report ready; abort it if the wait is cancelled."""
+        assert self._ready_future is not None
+        try:
+            return await self._ready_future
+        except asyncio.CancelledError:
+            # Nothing else owns a half-open connection, so stop its lifecycle task.
+            task = self._lifecycle_task
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
 
     async def _run_lifecycle(self) -> None:
         """
