@@ -56,6 +56,10 @@
         "command": "omnigent.open",
         "title": "Omnigent: Open",
         "icon": "media/omnigent-icon.svg"
+      },
+      {
+        "command": "omnigent.reload",
+        "title": "Omnigent: Reload"
       }
     ],
     "menus": {
@@ -68,6 +72,9 @@
       "commandPalette": [
         {
           "command": "omnigent.open"
+        },
+        {
+          "command": "omnigent.reload"
         }
       ]
     }
