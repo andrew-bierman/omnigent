@@ -863,6 +863,23 @@ async def test_usage_tracker_prefers_store_model_and_follows_switches(
     assert _posted(client, "external_model_change") == [{"model": "model-a"}, {"model": "model-b"}]
 
 
+async def test_usage_tracker_keeps_store_model_when_store_unreadable(
+    tmp_path, usage_bridge
+) -> None:
+    """A poll that cannot read the store does not flip the model to the config's and back."""
+    _write_hermes_config(usage_bridge, "from-config")
+    db = tmp_path / "state.db"
+    _put_session(db, "S1", model="model-a", input_tokens=10)
+    client = _FakeClient()
+    tracker = f._HermesUsageTracker(client, "conv", usage_bridge)
+    await tracker.flush(db, "S1")
+    await tracker.flush(tmp_path / "missing.db", "S1")
+    await tracker.flush(db, "S1")
+
+    assert _posted(client, "external_model_change") == [{"model": "model-a"}]
+    assert len(_posted(client, "external_session_usage")) == 1
+
+
 async def test_usage_tracker_posts_cumulative_usage(tmp_path, usage_bridge) -> None:
     """The input total includes both cache buckets, which Hermes stores separately."""
     db = tmp_path / "state.db"

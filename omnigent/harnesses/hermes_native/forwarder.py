@@ -343,6 +343,7 @@ class _HermesUsageTracker:
         self._session_id = session_id
         self._bridge_dir = bridge_dir
         self._config_model: str | None = None
+        self._store_model: str | None = None
         self._usage = _load_usage(bridge_dir)
         self._settled_model: str | None = None
         self._settled_usage: dict[str, object] | None = None
@@ -354,6 +355,12 @@ class _HermesUsageTracker:
         :param hermes_session_id: The Hermes session currently being tailed.
         """
         model, usage = await asyncio.to_thread(_read_hermes_usage, db_path, hermes_session_id)
+        # A poll that cannot read the store keeps the model the store last gave,
+        # so the report does not flip to the config's model and back.
+        if model is None:
+            model = self._store_model
+        else:
+            self._store_model = model
         if model is None:
             if self._config_model is None:
                 self._config_model = await asyncio.to_thread(
