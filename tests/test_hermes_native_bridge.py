@@ -749,6 +749,32 @@ def test_clone_hermes_session_remaps_workspace(tmp_path: Path) -> None:
     tgt.close()
 
 
+def test_clone_hermes_session_resets_usage(tmp_path: Path) -> None:
+    """A fork starts from zero usage; the source's spend is already reported once."""
+    source_db = tmp_path / "source" / "state.db"
+    source_db.parent.mkdir()
+    target_db = tmp_path / "target" / "state.db"
+    _create_source_db(source_db, "src")
+    src = sqlite3.connect(str(source_db))
+    # An intermediate schema: some usage columns exist, others do not.
+    src.execute("ALTER TABLE sessions ADD COLUMN input_tokens INTEGER DEFAULT 0")
+    src.execute("ALTER TABLE sessions ADD COLUMN output_tokens INTEGER DEFAULT 0")
+    src.execute("ALTER TABLE sessions ADD COLUMN estimated_cost_usd REAL")
+    src.execute("UPDATE sessions SET input_tokens = 9, output_tokens = 4, estimated_cost_usd = 2")
+    src.commit()
+    src.close()
+
+    b.clone_hermes_session(source_db, target_db, "src", "tgt")
+
+    query = "SELECT input_tokens, output_tokens, estimated_cost_usd FROM sessions"
+    tgt = sqlite3.connect(str(target_db))
+    assert tgt.execute(query).fetchall() == [(0, 0, None)]
+    tgt.close()
+    src = sqlite3.connect(str(source_db))
+    assert src.execute(query).fetchall() == [(9, 4, 2.0)]
+    src.close()
+
+
 def test_mint_hermes_session_id_returns_uuid() -> None:
     sid = b.mint_hermes_session_id()
     # Should be a valid UUID4 string.
