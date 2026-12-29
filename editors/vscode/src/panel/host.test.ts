@@ -1,8 +1,8 @@
 /**
- * Unit tests for the pure helpers in panel/host.ts (render decision + placeholder).
+ * Unit tests for the pure helpers in panel/host.ts (render decision + notice pages).
  */
 import { describe, it, expect } from "vitest";
-import { shouldUseIframe, renderResolvingHtml } from "./host";
+import { shouldUseIframe, renderNoticeHtml, type PanelNotice } from "./host";
 import type { ServerTarget } from "../config";
 
 function target(hostType: ServerTarget["hostType"]): ServerTarget {
@@ -26,11 +26,38 @@ describe("shouldUseIframe", () => {
   });
 });
 
-describe("renderResolvingHtml", () => {
-  it("is a self-contained placeholder with a CSP and no scripts", () => {
-    const html = renderResolvingHtml();
+describe("renderNoticeHtml", () => {
+  const notices: PanelNotice[] = [
+    "checking",
+    "no-manual-no-local",
+    "local-unhealthy",
+    "remote-unsupported",
+    "check-failed",
+  ];
+
+  it.each(notices)("renders %s as a self-contained page with a CSP and no scripts", (notice) => {
+    const html = renderNoticeHtml(notice);
     expect(html).toContain("Content-Security-Policy");
-    expect(html).toContain("Resolving Omnigent server");
+    expect(html).toContain("default-src 'none'");
     expect(html).not.toContain("<script");
+    expect(html).not.toContain("<iframe");
+    expect(html.toLowerCase()).not.toContain("token");
+  });
+
+  it("tells the user how to start a server when none is running", () => {
+    const html = renderNoticeHtml("no-manual-no-local");
+    expect(html).toContain("No local Omnigent server found");
+    expect(html).toContain("omnigent server");
+    expect(html).toContain("connects on its own");
+  });
+
+  it("says a running server is not healthy", () => {
+    expect(renderNoticeHtml("local-unhealthy")).toContain("did not pass its health check");
+  });
+
+  it("names the setting when its URL is not a localhost URL", () => {
+    const html = renderNoticeHtml("remote-unsupported");
+    expect(html).toContain("omnigent.serverUrl");
+    expect(html).toContain("not a localhost URL");
   });
 });

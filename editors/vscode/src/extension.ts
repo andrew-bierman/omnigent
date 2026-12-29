@@ -2,18 +2,19 @@
  * Omnigent VS Code extension entry point (minimal iframe-only build).
  *
  * activate() wires:
- *  - Config / local-server discovery
+ *  - The server-target resolver (settings + local-server discovery)
  *  - A minimal Sessions/home tree view (so the activity-bar icon renders) whose
  *    welcome content offers an "Open Omnigent" button
  *  - EditorPanelController: the single editor-beside iframe surface
- *  - The omnigent.open command
+ *  - The omnigent.open and omnigent.reload commands
+ *  - Re-resolving the server when omnigent.serverUrl changes
  */
 import * as vscode from "vscode";
-import { discoverLocalServer, DEFAULT_HEALTH_TIMEOUT_MS } from "./discovery";
-import { resolveServerTarget } from "./config";
-import { readSettings } from "./config/vscodeSettings";
+import { discoverLocalServer, probeHealth } from "./discovery";
+import { createTargetResolver } from "./config/currentTarget";
+import { readSettings, SERVER_URL_SETTING } from "./config/vscodeSettings";
 import { EditorPanelController } from "./panel/EditorPanelController";
-import { registerOpenPanel } from "./commands/openPanel";
+import { registerPanelCommands } from "./commands/openPanel";
 
 /** Id of the minimal activity-bar view (declared in package.json contributes.views). */
 const HOME_VIEW_ID = "omnigent.home";
@@ -35,48 +36,38 @@ class HomeTreeProvider implements vscode.TreeDataProvider<never> {
   }
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
+export function activate(context: vscode.ExtensionContext): void {
   output = vscode.window.createOutputChannel("Omnigent");
   context.subscriptions.push(output);
   output.appendLine("[omnigent] activating");
 
   // ── Single editor-beside iframe surface ───────────────────────────────────
-  controller = new EditorPanelController(context.extensionUri, output);
+  // The controller runs this resolver whenever the panel needs a server, so a
+  // server started or moved after activation is still found.
+  const resolveTarget = createTargetResolver({
+    readSettings,
+    discoverLocalServer: () => discoverLocalServer(),
+    probeHealth: (baseUrl) => probeHealth(baseUrl),
+  });
+  const panelController = new EditorPanelController(context.extensionUri, output, resolveTarget);
+  controller = panelController;
 
   // ── Minimal activity-bar view (makes the container icon render) ────────────
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider(HOME_VIEW_ID, new HomeTreeProvider()),
   );
 
-  // ── omnigent.open command ──────────────────────────────────────────────────
-  registerOpenPanel(context, controller);
+  // ── omnigent.open and omnigent.reload commands ─────────────────────────────
+  registerPanelCommands(context, panelController);
 
-  // ── Resolve the local server at activation ────────────────────────────────
-  try {
-    const settings = readSettings();
-    const discovery = await discoverLocalServer(undefined, DEFAULT_HEALTH_TIMEOUT_MS);
-    const resolution = resolveServerTarget(settings, {
-      found: discovery.found,
-      baseUrl: discovery.found ? discovery.baseUrl : undefined,
-      health: discovery.found ? discovery.health : undefined,
-    });
-
-    if (resolution.status === "resolved") {
-      const target = resolution.target;
-      controller.setResolved(target);
-      output.appendLine(
-        `[omnigent] target: ${target.baseUrl} (hostType=${target.hostType}, source=${target.source})`,
-      );
-    } else {
-      output.appendLine(
-        `[omnigent] no local server (${resolution.reason}); start \`omnigent server\` or set omnigent.serverUrl to a localhost URL`,
-      );
-    }
-  } catch (err) {
-    output.appendLine(
-      `[omnigent] init error: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  // ── Apply a changed server URL to an open panel ────────────────────────────
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration(SERVER_URL_SETTING)) {
+        void panelController.refresh();
+      }
+    }),
+  );
 
   output.appendLine("[omnigent] ready");
 }

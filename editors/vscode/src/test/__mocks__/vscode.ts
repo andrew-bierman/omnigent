@@ -2,8 +2,8 @@
  * Minimal vscode API stub for vitest unit tests.
  * Only the symbols actually imported by the modules under test need to be here.
  * The pure logic (csp, iframeHtml, host helpers, discovery, config) never calls
- * into vscode — only the thin adapters and EditorPanelController do, and the
- * controller test injects a fake panel via createWebviewPanel. This stub exists
+ * into vscode — only the thin adapters, extension.ts and EditorPanelController do,
+ * and their tests inject a fake panel via createWebviewPanel. This stub exists
  * mainly to satisfy the module resolver.
  */
 
@@ -25,6 +25,8 @@ export const window = {
 
 export const workspace = {
   getConfiguration: () => ({ get: (_key: string, def: unknown) => def }),
+  // The extension test overrides this to capture the listener.
+  onDidChangeConfiguration: (_listener: unknown) => ({ dispose: () => {} }),
 };
 
 export const commands = {
