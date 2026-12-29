@@ -14,7 +14,9 @@ import json
 import sqlite3
 from pathlib import Path
 
+import httpx
 import pytest
+import yaml
 
 from omnigent.harnesses.hermes_native import forwarder as f
 from omnigent.harnesses.hermes_native import status as hstatus
@@ -25,7 +27,17 @@ CREATE TABLE sessions (
     source TEXT NOT NULL,
     cwd TEXT,
     started_at REAL NOT NULL,
-    parent_session_id TEXT
+    parent_session_id TEXT,
+    end_reason TEXT,
+    model TEXT,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_write_tokens INTEGER DEFAULT 0,
+    reasoning_tokens INTEGER DEFAULT 0,
+    estimated_cost_usd REAL,
+    actual_cost_usd REAL,
+    cost_status TEXT
 );
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -760,57 +772,372 @@ async def test_forward_loop_rebases_idle_count_on_compaction_repin(tmp_path, mon
 # --- Usage tracker tests ---------------------------------------------------
 
 
-async def test_usage_tracker_posts_model_on_first_flush(tmp_path, monkeypatch) -> None:
-    """The tracker reads the model from the bridge config and posts it."""
-    # Write a per-session config with a model.
-    hermes_home = tmp_path / "hermes_home"
+#: Fields of which the server requires at least one on ``external_session_usage``
+#: (see ``_persist_external_session_usage``); a post without any is a 400.
+_ACCEPTED_USAGE_FIELDS = {
+    "context_tokens",
+    "context_window",
+    "cumulative_cost_usd",
+    "policy_cost_usd",
+    "cumulative_input_tokens",
+    "cumulative_output_tokens",
+}
+
+
+class _ScriptedClient(_FakeClient):
+    """Fake client answering POSTs with scripted outcomes, then 200s."""
+
+    def __init__(self, *outcomes: int | httpx.HTTPError) -> None:
+        super().__init__()
+        self._outcomes = list(outcomes)
+
+    async def post(self, url, json=None, **_kwargs):
+        await super().post(url, json=json)
+        outcome = self._outcomes.pop(0) if self._outcomes else 200
+        if isinstance(outcome, httpx.HTTPError):
+            raise outcome
+        return _Resp(outcome)
+
+
+@pytest.fixture
+def usage_bridge(tmp_path, monkeypatch) -> Path:
+    """An empty bridge dir, isolated from the developer's own ``~/.hermes``."""
+    monkeypatch.setattr(f.Path, "home", staticmethod(lambda: tmp_path / "home"))
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    return bridge_dir
+
+
+def _write_hermes_config(bridge_dir: Path, model: object) -> None:
+    hermes_home = bridge_dir / "hermes_home"
     hermes_home.mkdir()
-    import yaml
+    (hermes_home / "config.yaml").write_text(yaml.dump({"model": model}))
 
-    (hermes_home / "config.yaml").write_text(yaml.dump({"model": "claude-sonnet-4-20250514"}))
 
+def _put_session(db: Path, session_id: str, **columns: object) -> None:
+    """Insert or replace a ``sessions`` row, creating the store when missing."""
+    new_store = not db.exists()
+    con = sqlite3.connect(db)
+    if new_store:
+        con.executescript(_SCHEMA)
+    row = {"id": session_id, "source": "cli", "started_at": 1000.0, **columns}
+    con.execute(
+        f"INSERT OR REPLACE INTO sessions({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+        tuple(row.values()),
+    )
+    con.commit()
+    con.close()
+
+
+def _posted(client: _FakeClient, event_type: str) -> list[dict]:
+    return [body["data"] for _url, body in client.posts if body["type"] == event_type]
+
+
+async def test_usage_tracker_posts_config_model_as_model_change(tmp_path, usage_bridge) -> None:
+    """Without usage the model goes out alone, never as a usage event the server rejects."""
+    _write_hermes_config(usage_bridge, "claude-sonnet-4-20250514")
     client = _FakeClient()
-    tracker = f._HermesUsageTracker(client, "conv_usage", tmp_path)
-    await tracker.flush()
+    tracker = f._HermesUsageTracker(client, "conv_usage", usage_bridge)
+    await tracker.flush(tmp_path / "missing.db", "S1")
 
-    assert len(client.posts) == 1
-    url, body = client.posts[0]
-    assert url == "/v1/sessions/conv_usage/events"
-    assert body["type"] == "external_session_usage"
-    assert body["data"]["model"] == "claude-sonnet-4-20250514"
+    assert client.posts == [
+        (
+            "/v1/sessions/conv_usage/events",
+            {"type": "external_model_change", "data": {"model": "claude-sonnet-4-20250514"}},
+        )
+    ]
 
 
-async def test_usage_tracker_deduplicates(tmp_path, monkeypatch) -> None:
-    """Consecutive flushes with the same model do not re-post."""
-    hermes_home = tmp_path / "hermes_home"
-    hermes_home.mkdir()
-    import yaml
-
-    (hermes_home / "config.yaml").write_text(yaml.dump({"model": "gpt-4o"}))
-
+async def test_usage_tracker_prefers_store_model_and_follows_switches(
+    tmp_path, usage_bridge
+) -> None:
+    _write_hermes_config(usage_bridge, "from-config")
+    db = tmp_path / "state.db"
     client = _FakeClient()
-    tracker = f._HermesUsageTracker(client, "conv_dedup", tmp_path)
-    await tracker.flush()
-    await tracker.flush()
-    await tracker.flush()
+    tracker = f._HermesUsageTracker(client, "conv", usage_bridge)
+    _put_session(db, "S1", model="model-a")
+    await tracker.flush(db, "S1")
+    _put_session(db, "S1", model="model-b")
+    await tracker.flush(db, "S1")
 
-    assert len(client.posts) == 1  # only the first flush posts
+    assert _posted(client, "external_model_change") == [{"model": "model-a"}, {"model": "model-b"}]
 
 
-async def test_usage_tracker_no_post_when_no_model(tmp_path) -> None:
-    """No config / no model -> nothing posted."""
+async def test_usage_tracker_keeps_store_model_when_store_unreadable(
+    tmp_path, usage_bridge
+) -> None:
+    """A poll that cannot read the store does not flip the model to the config's and back."""
+    _write_hermes_config(usage_bridge, "from-config")
+    db = tmp_path / "state.db"
+    _put_session(db, "S1", model="model-a", input_tokens=10)
     client = _FakeClient()
-    tracker = f._HermesUsageTracker(client, "conv_none", tmp_path)
-    await tracker.flush()
-    assert len(client.posts) == 0
+    tracker = f._HermesUsageTracker(client, "conv", usage_bridge)
+    await tracker.flush(db, "S1")
+    await tracker.flush(tmp_path / "missing.db", "S1")
+    await tracker.flush(db, "S1")
+
+    assert _posted(client, "external_model_change") == [{"model": "model-a"}]
+    assert len(_posted(client, "external_session_usage")) == 1
+
+
+async def test_usage_tracker_posts_cumulative_usage(tmp_path, usage_bridge) -> None:
+    """The input total includes both cache buckets, which Hermes stores separately."""
+    db = tmp_path / "state.db"
+    _put_session(
+        db,
+        "S1",
+        model="model-a",
+        input_tokens=100,
+        output_tokens=20,
+        cache_read_tokens=1000,
+        cache_write_tokens=300,
+        reasoning_tokens=5,
+        estimated_cost_usd=0.25,
+        cost_status="estimated",
+    )
+    client = _FakeClient()
+    await f._HermesUsageTracker(client, "conv", usage_bridge).flush(db, "S1")
+
+    (usage,) = _posted(client, "external_session_usage")
+    assert usage == {
+        "cumulative_input_tokens": 1400,
+        "cumulative_cache_read_input_tokens": 1000,
+        "cumulative_output_tokens": 20,
+        "cumulative_cost_usd": 0.25,
+        "model": "model-a",
+    }
+    assert _ACCEPTED_USAGE_FIELDS & usage.keys()
+
+
+async def test_usage_tracker_deduplicates(tmp_path, usage_bridge) -> None:
+    """Each payload is posted once; growth posts again."""
+    db = tmp_path / "state.db"
+    _put_session(db, "S1", model="gpt-4o", input_tokens=10, output_tokens=1)
+    client = _FakeClient()
+    tracker = f._HermesUsageTracker(client, "conv_dedup", usage_bridge)
+    for _ in range(3):
+        await tracker.flush(db, "S1")
+    assert len(client.posts) == 2  # one model change, one usage
+
+    _put_session(db, "S1", model="gpt-4o", input_tokens=30, output_tokens=2)
+    await tracker.flush(db, "S1")
+    assert [u["cumulative_input_tokens"] for u in _posted(client, "external_session_usage")] == [
+        10,
+        30,
+    ]
+    assert len(_posted(client, "external_model_change")) == 1
+
+
+async def test_usage_tracker_no_post_without_model_or_usage(tmp_path, usage_bridge) -> None:
+    """A fresh session's zero counters are not posted: they would SET the server to 0."""
+    db = tmp_path / "state.db"
+    _put_session(db, "S1", estimated_cost_usd=0.0, cost_status="unknown")
+    client = _FakeClient()
+    await f._HermesUsageTracker(client, "conv_none", usage_bridge).flush(db, "S1")
+    assert client.posts == []
+
+
+async def test_usage_tracker_schema_without_token_columns(tmp_path, usage_bridge) -> None:
+    """A schema-11 store has no counters or model: only the config model is reported."""
+    _write_hermes_config(usage_bridge, "from-config")
+    db = tmp_path / "state.db"
+    _seed_db_v11(db, started_at=1000.0)
+    client = _FakeClient()
+    await f._HermesUsageTracker(client, "conv", usage_bridge).flush(db, "20260710_1")
+
+    assert _posted(client, "external_model_change") == [{"model": "from-config"}]
+    assert _posted(client, "external_session_usage") == []
+
+
+def test_read_hermes_usage_follows_only_compaction_parents(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    _put_session(db, "source", input_tokens=1, end_reason="branched")
+    _put_session(
+        db, "branch", input_tokens=10, end_reason="compression", parent_session_id="source"
+    )
+    _put_session(db, "tip", model="m", input_tokens=100, parent_session_id="branch")
+
+    model, usage = f._read_hermes_usage(db, "tip")
+    assert model == "m"
+    assert {sid: entry.input_tokens for sid, entry in usage.items()} == {"tip": 100, "branch": 10}
+
+
+def test_read_hermes_usage_survives_parent_cycle(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    _put_session(db, "a", end_reason="compression", parent_session_id="b")
+    _put_session(db, "b", end_reason="compression", parent_session_id="a")
+    _model, usage = f._read_hermes_usage(db, "a")
+    assert set(usage) == {"a", "b"}
+
+
+async def test_usage_tracker_sums_across_compaction_repin(tmp_path, usage_bridge) -> None:
+    """Re-pinning to a compaction child adds to the parent's totals instead of dropping them."""
+    db = tmp_path / "state.db"
+    parent = {"model": "m", "input_tokens": 100, "output_tokens": 10, "estimated_cost_usd": 0.5}
+    _put_session(db, "parent", **parent)
+    client = _FakeClient()
+    tracker = f._HermesUsageTracker(client, "conv", usage_bridge)
+    await tracker.flush(db, "parent")
+
+    _put_session(db, "parent", **parent, end_reason="compression")
+    _put_session(db, "child", model="m", parent_session_id="parent")
+    await tracker.flush(db, "child")
+    # The empty child changes nothing, including the reported cost.
+    assert len(_posted(client, "external_session_usage")) == 1
+
+    _put_session(
+        db,
+        "child",
+        model="m",
+        parent_session_id="parent",
+        input_tokens=7,
+        output_tokens=3,
+        estimated_cost_usd=0.25,
+    )
+    await tracker.flush(db, "child")
+    usage = _posted(client, "external_session_usage")[-1]
+    assert usage["cumulative_input_tokens"] == 107
+    assert usage["cumulative_output_tokens"] == 13
+    assert usage["cumulative_cost_usd"] == pytest.approx(0.75)
+
+
+async def test_usage_tracker_keeps_totals_across_terminal_relaunch(tmp_path, usage_bridge) -> None:
+    """A relaunched terminal runs an unrelated Hermes session; the totals carry on."""
+    db = tmp_path / "state.db"
+    _put_session(db, "first", input_tokens=100, output_tokens=10)
+    await f._HermesUsageTracker(_FakeClient(), "conv", usage_bridge).flush(db, "first")
+
+    f.clear_hermes_bridge_state(usage_bridge)
+    _put_session(db, "second", input_tokens=5, output_tokens=1)
+    client = _FakeClient()
+    await f._HermesUsageTracker(client, "conv", usage_bridge).flush(db, "second")
+
+    (usage,) = _posted(client, "external_session_usage")
+    assert usage["cumulative_input_tokens"] == 105
+    assert usage["cumulative_output_tokens"] == 11
+
+
+@pytest.mark.parametrize("stored", ["not json", "[]", '{"S0": {"input_tokens": 1}}'])
+async def test_usage_tracker_ignores_malformed_usage_file(tmp_path, usage_bridge, stored) -> None:
+    (usage_bridge / f._USAGE_FILE).write_text(stored)
+    db = tmp_path / "state.db"
+    _put_session(db, "S1", input_tokens=5, output_tokens=1)
+    client = _FakeClient()
+    await f._HermesUsageTracker(client, "conv", usage_bridge).flush(db, "S1")
+    assert _posted(client, "external_session_usage")[0]["cumulative_input_tokens"] == 5
+
+
+@pytest.mark.parametrize(
+    ("actual", "estimated", "status", "expected"),
+    [
+        (0.4, 0.5, "actual", 0.4),
+        (None, 0.5, "estimated", 0.5),
+        (None, 0.5, None, 0.5),
+        (None, 0.0, "included", 0.0),
+        # Hermes stores 0 for calls it cannot price: not a real $0.00.
+        (None, 0.0, "unknown", None),
+        (None, 0.0, None, None),
+        (None, None, None, None),
+        (None, float("inf"), "estimated", None),
+        (None, -1.0, "estimated", None),
+    ],
+)
+def test_recorded_cost(actual, estimated, status, expected) -> None:
+    assert f._recorded_cost(actual, estimated, status) == expected
+
+
+async def test_usage_tracker_omits_cost_when_a_session_is_unpriced(tmp_path, usage_bridge) -> None:
+    """A partial cost is withheld so the server prices the tokens instead."""
+    db = tmp_path / "state.db"
+    _put_session(db, "parent", input_tokens=100, estimated_cost_usd=0.5, end_reason="compression")
+    _put_session(
+        db,
+        "child",
+        input_tokens=10,
+        estimated_cost_usd=0.0,
+        cost_status="unknown",
+        parent_session_id="parent",
+    )
+    client = _FakeClient()
+    await f._HermesUsageTracker(client, "conv", usage_bridge).flush(db, "child")
+    (usage,) = _posted(client, "external_session_usage")
+    assert usage["cumulative_input_tokens"] == 110
+    assert "cumulative_cost_usd" not in usage
+
+
+async def test_usage_tracker_does_not_retry_rejected_payloads(tmp_path, usage_bridge) -> None:
+    """A 400 is final for that payload, but a changed payload is still sent."""
+    db = tmp_path / "state.db"
+    _put_session(db, "S1", model="m", input_tokens=10)
+    client = _ScriptedClient(400, 400)
+    tracker = f._HermesUsageTracker(client, "conv", usage_bridge)
+    await tracker.flush(db, "S1")
+    await tracker.flush(db, "S1")
+    assert len(client.posts) == 2  # one model change, one usage
+
+    _put_session(db, "S1", model="m", input_tokens=20)
+    await tracker.flush(db, "S1")
+    assert _posted(client, "external_session_usage")[-1]["cumulative_input_tokens"] == 20
+
+
+@pytest.mark.parametrize("failure", [503, 429, 401, httpx.ConnectError("down")])
+async def test_usage_tracker_retries_transient_failures(tmp_path, usage_bridge, failure) -> None:
+    db = tmp_path / "state.db"
+    _put_session(db, "S1", model="m", input_tokens=10)
+    client = _ScriptedClient(failure, failure)
+    tracker = f._HermesUsageTracker(client, "conv", usage_bridge)
+    for _ in range(3):
+        await tracker.flush(db, "S1")
+
+    # Both failed on the first flush, landed on the second, and stayed quiet after.
+    assert len(_posted(client, "external_model_change")) == 2
+    assert len(_posted(client, "external_session_usage")) == 2
+
+
+async def test_forward_loop_reports_usage_of_the_repinned_session(tmp_path, monkeypatch) -> None:
+    """The poll loop hands the tracker its store and the session it currently tails."""
+    db = tmp_path / "state.db"
+    _put_session(db, "parent", cwd=str(tmp_path), end_reason="compression")
+    _put_session(db, "child", cwd=str(tmp_path), parent_session_id="parent")
+    con = sqlite3.connect(db)
+    con.execute(
+        "INSERT INTO messages(session_id, role, content, compacted) VALUES (?,?,?,?)",
+        ("parent", "assistant", "summary", 1),
+    )
+    con.commit()
+    con.close()
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    f._write_state(bridge_dir, f._ForwardState(hermes_session_id="parent", last_id=1))
+    monkeypatch.setattr(f, "_persist_hermes_compaction_item", lambda *_a, **_k: _noop())
+
+    flushed: list[tuple[Path, str]] = []
+
+    async def _record_flush(_self, db_path, hermes_session_id) -> None:
+        flushed.append((db_path, hermes_session_id))
+
+    monkeypatch.setattr(f._HermesUsageTracker, "flush", _record_flush)
+    await _run_hermes_loop(
+        monkeypatch,
+        db=db,
+        bridge_dir=bridge_dir,
+        workspace=str(tmp_path),
+        statuses=[],
+        stop_after_iterations=1,
+    )
+    assert flushed == [(db, "child")]
+
+
+def test_read_model_from_hermes_config_mapping(usage_bridge) -> None:
+    """Hermes also writes ``model:`` as a mapping whose ``default`` is the model id."""
+    _write_hermes_config(usage_bridge, {"default": "mapped-model", "provider": "openrouter"})
+    assert f._read_model_from_hermes_config(usage_bridge) == "mapped-model"
 
 
 async def test_read_model_from_hermes_config_fallback(tmp_path, monkeypatch) -> None:
     """Falls back to ~/.hermes/config.yaml when no per-session config exists."""
     user_hermes = tmp_path / ".hermes"
     user_hermes.mkdir()
-    import yaml
-
     (user_hermes / "config.yaml").write_text(yaml.dump({"model": "from-user-config"}))
     monkeypatch.setattr(f.Path, "home", staticmethod(lambda: tmp_path))
 

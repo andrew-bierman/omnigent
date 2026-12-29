@@ -123,6 +123,19 @@ CREATE TABLE IF NOT EXISTS messages (
 """
 
 
+#: ``sessions`` usage columns and the SQL value a cloned session starts from.
+_CLONED_USAGE_RESETS = {
+    "input_tokens": "0",
+    "output_tokens": "0",
+    "cache_read_tokens": "0",
+    "cache_write_tokens": "0",
+    "reasoning_tokens": "0",
+    "estimated_cost_usd": "NULL",
+    "actual_cost_usd": "NULL",
+    "cost_status": "NULL",
+}
+
+
 def clone_hermes_session(
     source_db: Path,
     target_db: Path,
@@ -203,6 +216,19 @@ def clone_hermes_session(
             conn.execute(
                 "UPDATE sessions SET cwd = ? WHERE id = ?",
                 (workspace, target_session_id),
+            )
+
+        # The clone has spent nothing yet. Keeping the source's counters would
+        # report its usage a second time, against the fork.
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(sessions)")}
+        resets = [
+            f"{column} = {value}"
+            for column, value in _CLONED_USAGE_RESETS.items()
+            if column in columns
+        ]
+        if resets:
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(resets)} WHERE id = ?", (target_session_id,)
             )
 
         # Remap message rows to the new session id.
