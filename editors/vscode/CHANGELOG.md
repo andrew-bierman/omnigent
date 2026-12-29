@@ -2,6 +2,15 @@
 
 All notable changes to the Omnigent VS Code extension are documented here.
 
+## [Unreleased]
+
+- Opening the panel before the server is running no longer gets stuck on
+"Resolving Omnigent server…". The panel says what is wrong and connects on its
+own once a local server is up.
+- **Omnigent: Open** now finds a server that restarted on a different port, and
+changes to `omnigent.serverUrl` apply without reloading the window.
+- New **Omnigent: Reload** command to reload the panel.
+
 ## [0.1.0]
 
 Initial release — a minimal, iframe-only client for a locally running Omnigent
