@@ -44,6 +44,20 @@ describe("createTargetResolver", () => {
     expect(io.readSettings).toHaveBeenCalledTimes(3);
   });
 
+  it.each<[string, string | null]>([
+    ["empty", ""],
+    ["blank", "   "],
+    ["null", null],
+  ])("discovers a local server when the manual URL is %s", async (_label, serverUrl) => {
+    // settings.json can hold null, which the Settings type does not admit.
+    const io = makeIO({ readSettings: () => ({ serverUrl: serverUrl as string }) });
+    expect(await createTargetResolver(io)()).toMatchObject({
+      status: "resolved",
+      target: { baseUrl: "http://127.0.0.1:6767", source: "discovered" },
+    });
+    expect(io.probeHealth).not.toHaveBeenCalled();
+  });
+
   it("reports a discovered server that fails its health check", async () => {
     const io = makeIO({ discoverLocalServer: async () => discovered(6767, "timeout") });
     expect(await createTargetResolver(io)()).toEqual({

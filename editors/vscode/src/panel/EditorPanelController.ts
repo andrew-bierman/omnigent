@@ -147,7 +147,11 @@ export class EditorPanelController {
     // Neither of these proves the framed server is gone, so keep its session.
     const mayBeTransient = notice === "local-unhealthy" || notice === "check-failed";
     if (mayBeTransient && this.view?.kind === "frame") {
-      this.log(`keeping the open page despite: ${notice}`);
+      // A failed check already logged its error. A second line here would
+      // alternate with it on every retry and get past the repeat filter in log().
+      if (notice !== "check-failed") {
+        this.log(`keeping the open page despite: ${notice}`);
+      }
     } else {
       this.showNotice(panel, notice);
     }

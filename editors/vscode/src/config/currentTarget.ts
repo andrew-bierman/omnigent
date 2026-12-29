@@ -18,7 +18,8 @@ export interface TargetResolverIO {
 export function createTargetResolver(io: TargetResolverIO): TargetResolver {
   return async () => {
     const settings = io.readSettings();
-    if (settings.serverUrl.trim() === "") {
+    // Same emptiness test as resolveServerTarget: settings.json can hold null here.
+    if ((settings.serverUrl?.trim() ?? "") === "") {
       return resolveServerTarget(settings, await io.discoverLocalServer());
     }
 
