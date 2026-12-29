@@ -4,10 +4,11 @@ Builds a fixture SQLite store matching Goose 1.38.0's verified schema
 (``sessions`` + ``messages`` with a monotonic ``id`` cursor and JSON
 ``content_json``) and exercises discovery-by-name, message decode, attachment
 stripping, role mapping, the idempotent high-water cursor, tool-call extraction,
-and live-card per-turn response-id grouping. The poll-loop tests at the bottom
-drive ``forward_goose_store_to_session`` end to end against a recording poster
-to pin the live-card lifecycle (running/idle edges, stalled-turn backstop, and
-restart replay).
+and live-card per-turn response-id grouping. The poll-loop tests drive
+``forward_goose_store_to_session`` end to end against a recording poster to pin
+the live-card lifecycle (running/idle edges, stalled-turn backstop, and restart
+replay). The usage tests at the bottom drive ``_UsageMirror`` against a mock HTTP
+transport and a store that has Goose's usage columns.
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from collections.abc import AsyncIterator
 from pathlib import Path
+
+import httpx
+import pytest
 
 from omnigent.harnesses.goose_native import forwarder as f
 
@@ -514,3 +519,344 @@ async def test_restart_replay_closes_already_finished_turn(tmp_path, monkeypatch
     rec2 = _Recorder()
     await _run_loop(db, bridge, rec2, monkeypatch, _idle_seen(rec2, next_turn))
     assert rec2.statuses() == [("idle", turn), ("running", next_turn), ("idle", next_turn)]
+
+
+# ── usage and model mirror ────────────────────────────────────────────────────
+
+
+# The ``sessions`` usage columns of Goose 1.38, then the ones later builds add.
+_USAGE_COLUMNS = """
+ALTER TABLE sessions ADD COLUMN total_tokens INTEGER;
+ALTER TABLE sessions ADD COLUMN accumulated_input_tokens INTEGER;
+ALTER TABLE sessions ADD COLUMN accumulated_output_tokens INTEGER;
+ALTER TABLE sessions ADD COLUMN accumulated_cost REAL;
+ALTER TABLE sessions ADD COLUMN model_config_json TEXT;
+"""
+_CACHE_COLUMNS = "ALTER TABLE sessions ADD COLUMN accumulated_cache_read_tokens INTEGER;"
+
+_MODEL_CONFIG = json.dumps({"model_name": "example-model", "context_limit": 200_000})
+_USAGE_ROW: dict[str, object] = {
+    "total_tokens": 1_200,
+    "accumulated_input_tokens": 5_000,
+    "accumulated_output_tokens": 700,
+    "accumulated_cache_read_tokens": 4_000,
+    "accumulated_cost": 0.25,
+    "model_config_json": _MODEL_CONFIG,
+}
+_USAGE_DATA: dict[str, object] = {
+    "cumulative_input_tokens": 5_000,
+    "cumulative_output_tokens": 700,
+    "cumulative_cache_read_input_tokens": 4_000,
+    "cumulative_cost_usd": 0.25,
+    "context_tokens": 1_200,
+    "context_window": 200_000,
+    "model": "example-model",
+}
+_MODEL_EVENT = ("external_model_change", {"model": "example-model"})
+_USAGE_EVENT = ("external_session_usage", _USAGE_DATA)
+
+
+def _seed_usage_db(path: Path, *, cache_columns: bool = True) -> None:
+    """The live session row in a store with usage columns, all still NULL."""
+    _seed_empty_db(path)
+    con = sqlite3.connect(path)
+    con.executescript(_USAGE_COLUMNS + (_CACHE_COLUMNS if cache_columns else ""))
+    con.close()
+
+
+def _set_usage(db: Path, goose_session_id: str = _SID, **values: object) -> None:
+    con = sqlite3.connect(db)
+    assignments = ", ".join(f"{column} = ?" for column in values)
+    con.execute(
+        f"UPDATE sessions SET {assignments} WHERE id = ?", (*values.values(), goose_session_id)
+    )
+    con.commit()
+    con.close()
+
+
+class _EventServer:
+    """Records posted events; answers from *replies*, then with 202."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, object]]] = []
+        self.replies: list[int | Exception] = []
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_1/events"
+        body = json.loads(request.content)
+        self.events.append((body["type"], body["data"]))
+        reply = self.replies.pop(0) if self.replies else 202
+        if isinstance(reply, Exception):
+            raise reply
+        return httpx.Response(reply)
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url="http://test", transport=httpx.MockTransport(self.respond)
+        )
+
+
+@pytest.fixture
+def server() -> _EventServer:
+    return _EventServer()
+
+
+@pytest.fixture
+async def mirror(
+    server: _EventServer, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[f._UsageMirror]:
+    """A mirror posting to *server* that retries without a pause."""
+    monkeypatch.setattr(f, "_USAGE_RETRY_DELAY_S", 0.0)
+    async with server.client() as client:
+        yield f._UsageMirror(client, "conv_1")
+
+
+async def test_usage_mirror_posts_model_and_full_usage_once(tmp_path, server, mirror) -> None:
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW)
+
+    await mirror.sync(db, _SID)
+    await mirror.sync(db, _SID)
+
+    assert server.events == [_MODEL_EVENT, _USAGE_EVENT]
+
+
+async def test_usage_mirror_posts_again_when_totals_grow(tmp_path, server, mirror) -> None:
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW)
+    await mirror.sync(db, _SID)
+
+    _set_usage(db, total_tokens=1_500, accumulated_output_tokens=900, accumulated_cost=0.5)
+    await mirror.sync(db, _SID)
+
+    # The unchanged model is not announced twice.
+    assert server.events[2:] == [
+        (
+            "external_session_usage",
+            {
+                **_USAGE_DATA,
+                "context_tokens": 1_500,
+                "cumulative_output_tokens": 900,
+                "cumulative_cost_usd": 0.5,
+            },
+        )
+    ]
+
+
+async def test_usage_mirror_omits_columns_and_values_goose_lacks(tmp_path, server, mirror) -> None:
+    # Goose 1.38 has no cache columns, and leaves the cost NULL for unpriced models.
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db, cache_columns=False)
+    _set_usage(
+        db,
+        total_tokens=1_200,
+        accumulated_input_tokens=5_000,
+        accumulated_output_tokens=700,
+        model_config_json=_MODEL_CONFIG,
+    )
+
+    await mirror.sync(db, _SID)
+
+    absent = {"cumulative_cache_read_input_tokens", "cumulative_cost_usd"}
+    expected = {key: value for key, value in _USAGE_DATA.items() if key not in absent}
+    assert server.events == [_MODEL_EVENT, ("external_session_usage", expected)]
+
+
+async def test_usage_mirror_posts_nothing_without_usage_columns(tmp_path, server, mirror) -> None:
+    db = tmp_path / "sessions.db"
+    _seed_empty_db(db)
+
+    await mirror.sync(db, _SID)
+
+    assert server.events == []
+
+
+@pytest.mark.parametrize("amount", [None, 0])
+async def test_usage_mirror_posts_only_the_model_before_any_usage(
+    tmp_path, server, mirror, amount
+) -> None:
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    unused = dict.fromkeys(_USAGE_ROW, amount) | {
+        "accumulated_cost": None,
+        "model_config_json": _MODEL_CONFIG,
+    }
+    _set_usage(db, **unused)
+
+    await mirror.sync(db, _SID)
+
+    assert server.events == [_MODEL_EVENT]
+
+
+@pytest.mark.parametrize(
+    "model_config_json",
+    [None, "not-json", "[]", "{}", '{"model_name": null}', '{"model_name": " "}'],
+)
+async def test_usage_mirror_posts_usage_without_an_unusable_model(
+    tmp_path, server, mirror, model_config_json
+) -> None:
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW | {"model_config_json": model_config_json})
+
+    await mirror.sync(db, _SID)
+
+    absent = {"model", "context_window"}
+    expected = {key: value for key, value in _USAGE_DATA.items() if key not in absent}
+    assert server.events == [("external_session_usage", expected)]
+
+
+async def test_usage_mirror_omits_a_token_count_that_is_not_an_int(
+    tmp_path, server, mirror
+) -> None:
+    # The server rejects the whole report over one fractional token count.
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW | {"accumulated_output_tokens": 700.5})
+
+    await mirror.sync(db, _SID)
+
+    expected = {
+        key: value for key, value in _USAGE_DATA.items() if key != "cumulative_output_tokens"
+    }
+    assert server.events == [_MODEL_EVENT, ("external_session_usage", expected)]
+
+
+@pytest.mark.parametrize("catalog_window", [128_000, None])
+async def test_usage_mirror_uses_catalog_window_when_goose_stores_no_limit(
+    tmp_path, server, mirror, monkeypatch, catalog_window
+) -> None:
+    lookups: list[str] = []
+
+    def find_window(model: str) -> int | None:
+        lookups.append(model)
+        return catalog_window
+
+    monkeypatch.setattr("omnigent.llms.context_window.find_model_context_window", find_window)
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    model_config_json = json.dumps({"model_name": "example-model"})
+    _set_usage(db, **_USAGE_ROW | {"model_config_json": model_config_json})
+
+    await mirror.sync(db, _SID)
+    await mirror.sync(db, _SID)
+
+    event_type, data = server.events[-1]
+    assert event_type == "external_session_usage"
+    assert data.get("context_window") == catalog_window
+    assert lookups == ["example-model"]
+
+
+async def test_usage_mirror_adds_earlier_launches_of_the_session(tmp_path, server, mirror) -> None:
+    # Every terminal launch gets a new Goose row that counts from zero, while the
+    # server expects totals for the whole Omnigent session.
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    con = sqlite3.connect(db)
+    con.executemany(
+        "INSERT INTO sessions(id, name) VALUES (?, ?)",
+        [("earlier", "conv_1-1700000000000"), ("other", "conv_10-1700000000000")],
+    )
+    con.commit()
+    con.close()
+    _set_usage(db, **_USAGE_ROW)
+    _set_usage(db, "earlier", **_USAGE_ROW | {"accumulated_cost": 0.5, "total_tokens": 9_000})
+    _set_usage(db, "other", **_USAGE_ROW)
+
+    await mirror.sync(db, _SID)
+
+    assert server.events[-1] == (
+        "external_session_usage",
+        {
+            **_USAGE_DATA,
+            "cumulative_input_tokens": 10_000,
+            "cumulative_output_tokens": 1_400,
+            "cumulative_cache_read_input_tokens": 8_000,
+            "cumulative_cost_usd": 0.75,
+        },
+    )
+
+
+async def test_usage_mirror_waits_for_new_data_after_a_rejection(tmp_path, server, mirror) -> None:
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW)
+    server.replies = [202, 400]
+
+    await mirror.sync(db, _SID)
+    await mirror.sync(db, _SID)
+    assert server.events == [_MODEL_EVENT, _USAGE_EVENT]
+
+    _set_usage(db, accumulated_output_tokens=701)
+    await mirror.sync(db, _SID)
+    assert server.events[2:] == [
+        ("external_session_usage", {**_USAGE_DATA, "cumulative_output_tokens": 701})
+    ]
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError("refused"), 401, 409, 429, 503])
+async def test_usage_mirror_retries_transient_failures(tmp_path, server, mirror, failure) -> None:
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW)
+    server.replies = [202, failure]
+
+    await mirror.sync(db, _SID)
+    await mirror.sync(db, _SID)
+    await mirror.sync(db, _SID)
+
+    assert server.events == [_MODEL_EVENT, _USAGE_EVENT, _USAGE_EVENT]
+
+
+async def test_usage_mirror_pauses_after_a_transient_failure(
+    tmp_path, server, mirror, monkeypatch
+) -> None:
+    monkeypatch.setattr(f, "_USAGE_RETRY_DELAY_S", 60.0)
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW)
+    server.replies = [503]
+
+    await mirror.sync(db, _SID)
+    await mirror.sync(db, _SID)
+
+    assert server.events == [_MODEL_EVENT]
+
+
+async def test_loop_mirrors_usage_after_messages_and_survives_failures(
+    tmp_path, monkeypatch, server
+) -> None:
+    # A server that refuses usage must not stop or reorder the transcript.
+    monkeypatch.setattr(f, "_USAGE_RETRY_DELAY_S", 0.0)
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW)
+    _insert(db, "user", _prose("hi"))
+    first_id = _insert(db, "assistant", _prose("hello"))
+    rec = _Recorder()
+    server.replies = [httpx.ConnectError("refused")] * 2
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        rec.events.append(("usage", json.loads(request.content)["type"], None))
+        return server.respond(request)
+
+    def open_client(base_url: str, **_: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr("omnigent.cli_auth.open_server_client", open_client)
+    second_turn: list[str] = []
+
+    def finished() -> bool:
+        if not second_turn and server.events.count(_USAGE_EVENT) >= 2:
+            _insert(db, "user", _prose("more"))
+            second_turn.append(f"goose:turn:{_insert(db, 'assistant', _prose('sure'))}")
+        return bool(second_turn) and ("status", "idle", second_turn[0]) in rec.events
+
+    await _run_loop(db, tmp_path / "bridge", rec, monkeypatch, finished)
+
+    kinds = [kind for kind, _, _ in rec.events]
+    first_idle = rec.events.index(("status", "idle", f"goose:turn:{first_id}"))
+    assert kinds.index("usage") > first_idle
+    assert server.events[-2:] == [_MODEL_EVENT, _USAGE_EVENT]
