@@ -31,6 +31,14 @@ same turn id and a card left running by a crash still gets closed.
 The PTY-activity watcher continues to drive the generic session-level
 running/idle badge (id-less); the id-bearing edges here drive only the
 streaming lifecycle of the individual tool-call bubbles.
+
+**Usage and model**: the same ``sessions`` row carries Goose's running token
+totals, cost, context fill and model. After each poll's messages are mirrored,
+:class:`_UsageMirror` posts changes as ``external_session_usage`` and
+``external_model_change``. Goose starts a new row, counting from zero, on every
+terminal launch, so earlier launches' rows are added to keep the totals
+cumulative for the Omnigent session. The mirror is best-effort and never holds
+back the transcript.
 """
 
 from __future__ import annotations
@@ -39,6 +47,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -68,6 +77,21 @@ _POST_TIMEOUT_S = 30.0
 #: rows while it runs, and closing early makes the spinner flicker on exactly
 #: the calls the live card is most useful for.
 _STALLED_TURN_IDLE_S = 300.0
+
+# Usage/model posts share the poll loop with the transcript, so a slow server gets
+# a short timeout and a pause between retries instead of stalling every poll.
+_USAGE_POST_TIMEOUT_S = 5.0
+_USAGE_RETRY_DELAY_S = 5.0
+_RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({408, 429})
+
+#: Goose's running-total ``sessions`` columns and the usage fields they fill.
+#: ``accumulated_input_tokens`` already includes cache reads, as the server expects.
+_CUMULATIVE_USAGE_FIELDS = {
+    "accumulated_input_tokens": "cumulative_input_tokens",
+    "accumulated_output_tokens": "cumulative_output_tokens",
+    "accumulated_cache_read_tokens": "cumulative_cache_read_input_tokens",
+    "accumulated_cost": "cumulative_cost_usd",
+}
 
 # Supervisor backoff (mirrors cursor_native_forwarder.supervise_cursor_forwarder).
 _SUPERVISOR_INITIAL_BACKOFF_S = 1.0
@@ -199,6 +223,86 @@ def _resolve_goose_session_id(db_path: Path, session_name: str) -> str | None:
     finally:
         con.close()
     return row[0] if row and isinstance(row[0], str) else None
+
+
+def _read_session_columns(
+    db_path: Path, columns: tuple[str, ...], goose_session_id: str
+) -> dict[str, object] | None:
+    """Read *columns* of one Goose ``sessions`` row, skipping any the schema lacks.
+
+    Goose adds usage columns by migration (1.38 has no cache columns), so the live
+    schema decides what is selected.
+
+    :returns: Values by column name, empty when there is no such row or column, or
+        ``None`` when the store could not be read.
+    """
+    return _select_session_columns(db_path, columns, "{}", "id = ?", (goose_session_id,))
+
+
+def _read_earlier_launch_totals(
+    db_path: Path, session_id: str, goose_session_id: str
+) -> dict[str, object] | None:
+    """Sum the usage of this Omnigent session's previous Goose launches.
+
+    The runner names each launch ``<omnigent-session-id>-<launch-ms>``. Without
+    these rows a relaunch would report totals below the ones already posted.
+
+    :returns: Totals by column name, or ``None`` when the store could not be read.
+    """
+    name_prefix = f"{session_id}-"
+    return _select_session_columns(
+        db_path,
+        tuple(_CUMULATIVE_USAGE_FIELDS),
+        "SUM({})",
+        "id != ? AND substr(name, 1, ?) = ?",
+        (goose_session_id, len(name_prefix), name_prefix),
+    )
+
+
+def _select_session_columns(
+    db_path: Path,
+    columns: tuple[str, ...],
+    expression: str,
+    condition: str,
+    parameters: tuple[object, ...],
+) -> dict[str, object] | None:
+    """Select *expression* over each of *columns* that exists in ``sessions``."""
+    con = _connect_ro(db_path)
+    if con is None:
+        return None
+    try:
+        existing = {row[1] for row in con.execute("PRAGMA table_info(sessions)")}
+        selected = [column for column in columns if column in existing]
+        if not selected:
+            return {}
+        expressions = ", ".join(expression.format(column) for column in selected)
+        row = con.execute(
+            f"SELECT {expressions} FROM sessions WHERE {condition}", parameters
+        ).fetchone()
+    except sqlite3.Error as exc:
+        _warn_sqlite_once("usage read", exc)
+        return None
+    finally:
+        con.close()
+    return dict(zip(selected, row, strict=True)) if row else {}
+
+
+def _usage_amount(value: object) -> int | float | None:
+    """Return *value* if the server would accept it as a usage amount."""
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        return value
+    return None
+
+
+def _parse_model_config(model_config_json: object) -> dict[str, object]:
+    """Decode ``sessions.model_config_json``, or return empty when it is unusable."""
+    if not isinstance(model_config_json, str):
+        return {}
+    try:
+        config = json.loads(model_config_json)
+    except ValueError:
+        return {}
+    return config if isinstance(config, dict) else {}
 
 
 @dataclass
@@ -605,6 +709,127 @@ async def _post_conversation_item(
     resp.raise_for_status()
 
 
+class _UsageMirror:
+    """Post Goose's stored usage totals and model when they change.
+
+    Goose keeps running totals itself, so nothing is persisted here: a restarted
+    forwarder re-posts the current values, which the server treats as a no-op.
+    """
+
+    def __init__(self, client: httpx.AsyncClient, session_id: str) -> None:
+        self._client = client
+        self._session_id = session_id
+        self._earlier_launches: dict[str, object] | None = None
+        self._context_windows: dict[str, int | None] = {}
+        # Last payload per event type that was delivered or permanently rejected.
+        self._settled: dict[str, dict[str, object]] = {}
+        self._retry_at = 0.0
+
+    async def sync(self, db_path: Path, goose_session_id: str) -> None:
+        """Mirror the current model and usage of *goose_session_id*."""
+        current = await asyncio.to_thread(
+            _read_session_columns,
+            db_path,
+            ("model_config_json", "total_tokens", *_CUMULATIVE_USAGE_FIELDS),
+            goose_session_id,
+        )
+        if not current:
+            return
+        model_config = _parse_model_config(current.get("model_config_json"))
+        model_name = model_config.get("model_name")
+        model = model_name.strip() if isinstance(model_name, str) else ""
+        if model:
+            await self._post_if_changed("external_model_change", {"model": model})
+
+        # Goose stores zeros when the provider reports no usage. Posting those would
+        # price an unmetered session at $0.00.
+        if not any(
+            _usage_amount(current.get(column))
+            for column in ("total_tokens", *_CUMULATIVE_USAGE_FIELDS)
+        ):
+            return
+        if self._earlier_launches is None:
+            # Earlier launches' terminals are gone, so their totals no longer change.
+            self._earlier_launches = await asyncio.to_thread(
+                _read_earlier_launch_totals, db_path, self._session_id, goose_session_id
+            )
+            if self._earlier_launches is None:
+                return
+        usage: dict[str, object] = {}
+        for column, usage_field in _CUMULATIVE_USAGE_FIELDS.items():
+            amounts = [
+                amount
+                for amount in (
+                    _usage_amount(self._earlier_launches.get(column)),
+                    _usage_amount(current.get(column)),
+                )
+                if amount is not None
+            ]
+            if amounts:
+                usage[usage_field] = sum(amounts)
+        context_tokens = _usage_amount(current.get("total_tokens"))
+        if context_tokens is not None:
+            usage["context_tokens"] = context_tokens
+            context_window = await self._context_window(model, model_config.get("context_limit"))
+            if context_window is not None:
+                usage["context_window"] = context_window
+        if model:
+            usage["model"] = model
+        await self._post_if_changed("external_session_usage", usage)
+
+    async def _context_window(self, model: str, context_limit: object) -> int | None:
+        """Return Goose's own context limit, else the catalog's, else ``None``.
+
+        Newer Goose builds no longer store the limit. The web context ring needs a
+        window, and a guessed default would draw it wrong.
+        """
+        if type(context_limit) is int and context_limit > 0:
+            return context_limit
+        if not model:
+            return None
+        if model not in self._context_windows:
+            from omnigent.llms.context_window import find_model_context_window
+
+            try:
+                window = await asyncio.to_thread(find_model_context_window, model)
+            except Exception:
+                # The window is optional metadata; a failed lookup must not stop usage.
+                _logger.exception("goose forwarder context-window lookup failed for %s", model)
+                window = None
+            self._context_windows[model] = window
+        return self._context_windows[model]
+
+    async def _post_if_changed(self, event_type: str, data: dict[str, object]) -> None:
+        """POST one event unless its data is settled or a retry pause is running.
+
+        Transport errors and transient statuses are retried after a pause. Any other
+        client error would fail the same way again, so it waits for new data.
+        """
+        if self._settled.get(event_type) == data or time.monotonic() < self._retry_at:
+            return
+        try:
+            response = await self._client.post(
+                f"/v1/sessions/{self._session_id}/events",
+                json={"type": event_type, "data": data},
+                timeout=_USAGE_POST_TIMEOUT_S,
+            )
+        except httpx.HTTPError as exc:
+            _logger.warning("goose forwarder %s POST failed: %r", event_type, exc)
+            self._retry_at = time.monotonic() + _USAGE_RETRY_DELAY_S
+            return
+        if not response.is_success:
+            _logger.warning(
+                "goose forwarder %s POST failed: status=%s", event_type, response.status_code
+            )
+            if (
+                not response.is_client_error
+                or response.status_code in _RETRYABLE_CLIENT_ERROR_STATUSES
+            ):
+                self._retry_at = time.monotonic() + _USAGE_RETRY_DELAY_S
+                return
+        self._settled[event_type] = data
+
+
 async def forward_goose_store_to_session(
     *,
     base_url: str,
@@ -623,7 +848,8 @@ async def forward_goose_store_to_session(
     ``--name <omnigent-session-id>`` the runner launched with), then polls its
     ``messages`` rows, posting each new user/assistant row as an
     ``external_conversation_item``. The high-water ``id`` is persisted to
-    ``bridge_dir`` so a supervisor restart resumes without re-posting.
+    ``bridge_dir`` so a supervisor restart resumes without re-posting. Usage and
+    model changes are mirrored after each poll's messages.
 
     :param base_url: Omnigent server base URL.
     :param headers: Static HTTP headers (auth normally via ``auth``).
@@ -651,6 +877,7 @@ async def forward_goose_store_to_session(
     from omnigent.cli_auth import open_server_client
 
     async with open_server_client(base_url, headers=headers, auth=auth, timeout=timeout) as client:
+        usage_mirror = _UsageMirror(client, session_id)
         while True:
             try:
                 if needs_replay and goose_session_id is not None:
@@ -748,6 +975,8 @@ async def forward_goose_store_to_session(
                         )
                         # Keep response_id: a late resume rejoins the same turn.
                         state.live = False
+
+                    await usage_mirror.sync(db, goose_session_id)
 
             except asyncio.CancelledError:
                 raise
