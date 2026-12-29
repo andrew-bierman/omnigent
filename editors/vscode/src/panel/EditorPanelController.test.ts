@@ -187,6 +187,25 @@ describe("EditorPanelController", () => {
     expect(fake.panel.webview.html).toContain('src="http://127.0.0.1:7001"');
   });
 
+  it("keeps an open session through failed checks without a log line per retry", async () => {
+    controller.ensure();
+    await flushCheck();
+    const pageCount = fake.pages.length;
+
+    resolveTarget.mockRejectedValue(new Error("probe exploded"));
+    controller.ensure();
+    await flushCheck();
+    expect(logLines.join("\n")).toContain("probe exploded");
+    const lineCount = logLines.length;
+
+    await advanceToRetry();
+    await advanceToRetry();
+
+    expect(resolveTarget).toHaveBeenCalledTimes(4);
+    expect(fake.pages).toHaveLength(pageCount);
+    expect(logLines).toHaveLength(lineCount);
+  });
+
   it("reloads a frame that loaded before its manual server was up, exactly once", async () => {
     resolveTarget.mockResolvedValue(resolvedAt(9000, true));
     controller.ensure();
@@ -256,6 +275,21 @@ describe("EditorPanelController", () => {
       expect(createSpy).toHaveBeenCalledTimes(1);
       expect(fake.panel.webview.html).toContain('id="omnigent-frame"');
     });
+  });
+
+  it("frames the server again in a panel reopened after it was closed", async () => {
+    controller.ensure();
+    await flushCheck();
+    fake.panel.dispose();
+    const pageCount = fake.pages.length;
+
+    controller.ensure();
+    expect(fake.panel.webview.html).toContain("Looking for your Omnigent server");
+    await flushCheck();
+
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(fake.pages).toHaveLength(pageCount + 2);
+    expect(fake.panel.webview.html).toContain('id="omnigent-frame"');
   });
 
   it("refresh() checks nothing while no panel is open", async () => {
