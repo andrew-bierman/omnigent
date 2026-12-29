@@ -6,6 +6,9 @@
 import * as vscode from "vscode";
 import type { Settings } from "./index";
 
+/** Full id of the server URL setting, for configuration-change events. */
+export const SERVER_URL_SETTING = "omnigent.serverUrl";
+
 export function readSettings(): Settings {
   const cfg = vscode.workspace.getConfiguration("omnigent");
   return {
