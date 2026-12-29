@@ -708,6 +708,22 @@ async def test_usage_mirror_posts_usage_without_an_unusable_model(
     assert server.events == [("external_session_usage", expected)]
 
 
+async def test_usage_mirror_omits_a_token_count_that_is_not_an_int(
+    tmp_path, server, mirror
+) -> None:
+    # The server rejects the whole report over one fractional token count.
+    db = tmp_path / "sessions.db"
+    _seed_usage_db(db)
+    _set_usage(db, **_USAGE_ROW | {"accumulated_output_tokens": 700.5})
+
+    await mirror.sync(db, _SID)
+
+    expected = {
+        key: value for key, value in _USAGE_DATA.items() if key != "cumulative_output_tokens"
+    }
+    assert server.events == [_MODEL_EVENT, ("external_session_usage", expected)]
+
+
 @pytest.mark.parametrize("catalog_window", [128_000, None])
 async def test_usage_mirror_uses_catalog_window_when_goose_stores_no_limit(
     tmp_path, server, mirror, monkeypatch, catalog_window
@@ -780,7 +796,7 @@ async def test_usage_mirror_waits_for_new_data_after_a_rejection(tmp_path, serve
     ]
 
 
-@pytest.mark.parametrize("failure", [httpx.ConnectError("refused"), 429, 503])
+@pytest.mark.parametrize("failure", [httpx.ConnectError("refused"), 401, 409, 429, 503])
 async def test_usage_mirror_retries_transient_failures(tmp_path, server, mirror, failure) -> None:
     db = tmp_path / "sessions.db"
     _seed_usage_db(db)

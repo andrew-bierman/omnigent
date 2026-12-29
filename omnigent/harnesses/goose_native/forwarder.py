@@ -82,7 +82,9 @@ _STALLED_TURN_IDLE_S = 300.0
 # a short timeout and a pause between retries instead of stalling every poll.
 _USAGE_POST_TIMEOUT_S = 5.0
 _USAGE_RETRY_DELAY_S = 5.0
-_RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({408, 429})
+#: 4xx statuses that pass on their own (auth lapse, rate limit, contention), as in
+#: the kimi forwarder. Any other 4xx rejects the payload itself.
+_RETRYABLE_CLIENT_ERROR_STATUSES = frozenset({401, 403, 408, 409, 425, 429})
 
 #: Goose's running-total ``sessions`` columns and the usage fields they fill.
 #: ``accumulated_input_tokens`` already includes cache reads, as the server expects.
@@ -92,6 +94,8 @@ _CUMULATIVE_USAGE_FIELDS = {
     "accumulated_cache_read_tokens": "cumulative_cache_read_input_tokens",
     "accumulated_cost": "cumulative_cost_usd",
 }
+#: The one usage column that may hold a fraction; the rest are token counts.
+_COST_COLUMN = "accumulated_cost"
 
 # Supervisor backoff (mirrors cursor_native_forwarder.supervise_cursor_forwarder).
 _SUPERVISOR_INITIAL_BACKOFF_S = 1.0
@@ -287,11 +291,16 @@ def _select_session_columns(
     return dict(zip(selected, row, strict=True)) if row else {}
 
 
-def _usage_amount(value: object) -> int | float | None:
-    """Return *value* if the server would accept it as a usage amount."""
-    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
-        return value
-    return None
+def _usage_amount(column: str, value: object) -> int | float | None:
+    """Return *value* if the server would accept it as the amount of *column*.
+
+    The server rejects a whole usage report over one token count that is not an int.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and column != _COST_COLUMN:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def _parse_model_config(model_config_json: object) -> dict[str, object]:
@@ -744,7 +753,7 @@ class _UsageMirror:
         # Goose stores zeros when the provider reports no usage. Posting those would
         # price an unmetered session at $0.00.
         if not any(
-            _usage_amount(current.get(column))
+            _usage_amount(column, current.get(column))
             for column in ("total_tokens", *_CUMULATIVE_USAGE_FIELDS)
         ):
             return
@@ -760,14 +769,14 @@ class _UsageMirror:
             amounts = [
                 amount
                 for amount in (
-                    _usage_amount(self._earlier_launches.get(column)),
-                    _usage_amount(current.get(column)),
+                    _usage_amount(column, self._earlier_launches.get(column)),
+                    _usage_amount(column, current.get(column)),
                 )
                 if amount is not None
             ]
             if amounts:
                 usage[usage_field] = sum(amounts)
-        context_tokens = _usage_amount(current.get("total_tokens"))
+        context_tokens = _usage_amount("total_tokens", current.get("total_tokens"))
         if context_tokens is not None:
             usage["context_tokens"] = context_tokens
             context_window = await self._context_window(model, model_config.get("context_limit"))
