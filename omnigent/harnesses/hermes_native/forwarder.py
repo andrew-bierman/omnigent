@@ -58,11 +58,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from itertools import groupby
 from pathlib import Path
 
@@ -92,6 +93,17 @@ _SUPERVISOR_HEALTHY_UPTIME_S = 60.0
 _DISCOVERY_SKEW_S = 10.0
 
 _STATE_FILE = "hermes_forwarder.json"
+
+#: Usage last read for every Hermes session this Omnigent session has run. Kept
+#: apart from ``_STATE_FILE`` because it must outlive a terminal relaunch: the new
+#: Hermes session starts from zero while the server expects session-wide totals.
+_USAGE_FILE = "hermes_usage.json"
+
+#: Ancestors followed when collecting usage across compactions.
+_MAX_LINEAGE_DEPTH = 100
+
+#: Client-error statuses worth retrying unchanged; any other 4xx rejects the payload.
+_RETRYABLE_CLIENT_ERRORS = frozenset({401, 408, 409, 425, 429})
 
 #: Event type for a one-shot reasoning (thinking) mirror, matching the
 #: codex-/opencode-native forwarders' transient reasoning contract.
@@ -154,6 +166,8 @@ def _read_model_from_hermes_config(bridge_dir: Path) -> str | None:
 
             data = yaml.safe_load(config_path.read_text()) or {}
             model = data.get("model")
+            if isinstance(model, dict):
+                model = model.get("default")
             if isinstance(model, str) and model:
                 return model
         except Exception:  # noqa: BLE001
@@ -161,19 +175,162 @@ def _read_model_from_hermes_config(bridge_dir: Path) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _HermesUsage:
+    """Cumulative usage Hermes recorded for one of its sessions.
+
+    :param input_tokens: Whole prompt total, including cache reads and writes.
+    :param cache_read_tokens: The cache-read portion of *input_tokens*.
+    :param output_tokens: Output total (Hermes already counts reasoning in it).
+    :param cost_usd: Recorded cost, or ``None`` when Hermes could not price it.
+    """
+
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float | None = None
+
+
+def _token_count(value: object) -> int:
+    """Return a stored token counter, treating NULL or malformed values as zero."""
+    return value if isinstance(value, int) and value > 0 else 0
+
+
+def _recorded_cost(actual: object, estimated: object, status: object) -> float | None:
+    """Return the cost Hermes recorded for a session, or ``None`` when unpriced.
+
+    Hermes stores an estimate of ``0`` for calls it cannot price, so a zero counts
+    only when ``cost_status`` vouches for it (e.g. ``"included"``). Reporting it
+    otherwise would show $0.00 and stop the server from pricing the tokens.
+    """
+    cost = actual
+    if cost is None:
+        if status == "unknown" or (not status and not estimated):
+            return None
+        cost = estimated
+    if isinstance(cost, (int, float)) and math.isfinite(cost) and cost >= 0:
+        return float(cost)
+    return None
+
+
+def _read_hermes_usage(
+    db_path: Path, hermes_session_id: str
+) -> tuple[str | None, dict[str, _HermesUsage]]:
+    """Read the model and per-session usage behind *hermes_session_id*.
+
+    Compaction moves a conversation to a child session whose counters start at
+    zero, so the ancestors it was compacted from are read too. Other parents
+    (``/branch``, delegation) are separate spend and end the walk. Columns missing
+    from older schemas are read as absent.
+
+    :returns: The tailed session's model (``None`` if not recorded) and usage keyed
+        by Hermes session id (empty if the schema has no token counters).
+    """
+    con = _connect_ro(db_path)
+    if con is None:
+        return None, {}
+    model: str | None = None
+    usage: dict[str, _HermesUsage] = {}
+    try:
+        columns = _table_columns(con, "sessions")
+        names = (
+            "model",
+            "parent_session_id",
+            "end_reason",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "actual_cost_usd",
+            "estimated_cost_usd",
+            "cost_status",
+        )
+        selected = ", ".join(name if name in columns else f"NULL AS {name}" for name in names)
+        has_tokens = {"input_tokens", "output_tokens"} <= columns
+        session_id: object = hermes_session_id
+        visited: set[str] = set()
+        while (
+            isinstance(session_id, str)
+            and session_id
+            and session_id not in visited
+            and len(visited) < _MAX_LINEAGE_DEPTH
+        ):
+            values = con.execute(
+                f"SELECT {selected} FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if values is None:
+                break
+            row = dict(zip(names, values, strict=True))
+            if not visited:
+                if isinstance(row["model"], str) and row["model"].strip():
+                    model = row["model"]
+            elif "end_reason" in columns and row["end_reason"] != "compression":
+                break
+            visited.add(session_id)
+            if has_tokens:
+                # Hermes' ``input_tokens`` excludes both cache buckets
+                # (``CanonicalUsage.prompt_tokens`` in its agent/usage_pricing.py).
+                cache_read = _token_count(row["cache_read_tokens"])
+                usage[session_id] = _HermesUsage(
+                    input_tokens=_token_count(row["input_tokens"])
+                    + cache_read
+                    + _token_count(row["cache_write_tokens"]),
+                    cache_read_tokens=cache_read,
+                    output_tokens=_token_count(row["output_tokens"]),
+                    cost_usd=_recorded_cost(
+                        row["actual_cost_usd"], row["estimated_cost_usd"], row["cost_status"]
+                    ),
+                )
+            session_id = row["parent_session_id"]
+    except sqlite3.Error as exc:
+        _warn_sqlite_once("usage read", exc)
+    finally:
+        con.close()
+    return model, usage
+
+
+def _load_usage(bridge_dir: Path) -> dict[str, _HermesUsage]:
+    """Load the usage persisted by :func:`_save_usage`, or empty if unreadable."""
+    try:
+        data = json.loads((bridge_dir / _USAGE_FILE).read_text(encoding="utf-8"))
+        return {
+            session_id: _HermesUsage(
+                input_tokens=int(entry["input_tokens"]),
+                cache_read_tokens=int(entry["cache_read_tokens"]),
+                output_tokens=int(entry["output_tokens"]),
+                cost_usd=None if entry["cost_usd"] is None else float(entry["cost_usd"]),
+            )
+            for session_id, entry in data.items()
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def _save_usage(bridge_dir: Path, usage: dict[str, _HermesUsage]) -> None:
+    """Atomically persist per-Hermes-session usage (best-effort)."""
+    try:
+        tmp = bridge_dir / (_USAGE_FILE + ".tmp")
+        tmp.write_text(
+            json.dumps({session_id: asdict(entry) for session_id, entry in usage.items()}),
+            encoding="utf-8",
+        )
+        os.replace(tmp, bridge_dir / _USAGE_FILE)
+    except OSError:
+        _logger.warning(
+            "hermes forwarder could not persist usage to %s", bridge_dir, exc_info=True
+        )
+
+
 class _HermesUsageTracker:
-    """Post ``external_session_usage`` events for a hermes-native session.
+    """Report a hermes-native session's model and cumulative usage.
 
-    Hermes' SQLite ``state.db`` does not expose per-message token counts, so
-    this tracker posts only the model name to the server — enough for the
-    server to associate the model for display and (eventually) pricing.
+    The model goes out as ``external_model_change`` and the totals as
+    ``external_session_usage``, each only when it differs from the last one the
+    server settled. Totals cover every Hermes session this Omnigent session has
+    run, so neither a compaction nor a terminal relaunch makes them drop.
 
-    Follows the :class:`omnigent.harnesses.codex_native.forwarder._SessionUsageCoalescer`
-    pattern: deduplicates (only posts when the model changes) and is flushed
-    from the poll loop.
-
-    TODO: Token-level cost tracking (input_tokens, output_tokens, total_tokens)
-    requires Hermes to expose usage data in its state.db or session transcript.
+    Hermes keeps delegated subagents' spend on their own sessions, which are not
+    included here.
     """
 
     def __init__(
@@ -185,29 +342,85 @@ class _HermesUsageTracker:
         self._client = client
         self._session_id = session_id
         self._bridge_dir = bridge_dir
-        self._model: str | None = None
-        self._posted_model: str | None = None
+        self._config_model: str | None = None
+        self._usage = _load_usage(bridge_dir)
+        self._settled_model: str | None = None
+        self._settled_usage: dict[str, object] | None = None
 
-    async def flush(self) -> None:
-        """Post the model name if it changed since the last flush."""
-        if self._model is None:
-            self._model = await asyncio.to_thread(_read_model_from_hermes_config, self._bridge_dir)
-        if not self._model or self._model == self._posted_model:
-            return
+    async def flush(self, db_path: Path, hermes_session_id: str) -> None:
+        """Post the model and usage totals that changed since the last flush.
+
+        :param db_path: The Hermes ``state.db`` being tailed.
+        :param hermes_session_id: The Hermes session currently being tailed.
+        """
+        model, usage = await asyncio.to_thread(_read_hermes_usage, db_path, hermes_session_id)
+        if model is None:
+            if self._config_model is None:
+                self._config_model = await asyncio.to_thread(
+                    _read_model_from_hermes_config, self._bridge_dir
+                )
+            model = self._config_model
+        merged = {**self._usage, **usage}
+        if merged != self._usage:
+            self._usage = merged
+            await asyncio.to_thread(_save_usage, self._bridge_dir, merged)
+
+        if (
+            model
+            and model != self._settled_model
+            and await self._post("external_model_change", {"model": model})
+        ):
+            self._settled_model = model
+        payload = self._usage_payload(model)
+        if (
+            payload is not None
+            and payload != self._settled_usage
+            and await self._post("external_session_usage", payload)
+        ):
+            self._settled_usage = payload
+
+    def _usage_payload(self, model: str | None) -> dict[str, object] | None:
+        """Build the cumulative usage event data, or ``None`` before any usage."""
+        # Sessions without tokens yet are unpriced; they must not hide the others' cost.
+        used = [
+            entry
+            for entry in self._usage.values()
+            if entry.input_tokens or entry.output_tokens or entry.cost_usd
+        ]
+        if not used:
+            return None
+        payload: dict[str, object] = {
+            "cumulative_input_tokens": sum(entry.input_tokens for entry in used),
+            "cumulative_cache_read_input_tokens": sum(entry.cache_read_tokens for entry in used),
+            "cumulative_output_tokens": sum(entry.output_tokens for entry in used),
+        }
+        if model:
+            payload["model"] = model
+        # A partial cost would under-report; without one the server prices the tokens.
+        costs = [entry.cost_usd for entry in used if entry.cost_usd is not None]
+        if len(costs) == len(used):
+            payload["cumulative_cost_usd"] = sum(costs)
+        return payload
+
+    async def _post(self, event_type: str, data: dict[str, object]) -> bool:
+        """POST one session event and return whether its payload is settled.
+
+        A rejected payload is settled too: re-sending it unchanged cannot succeed.
+        """
         try:
             resp = await self._client.post(
                 f"/v1/sessions/{self._session_id}/events",
-                json={
-                    "type": "external_session_usage",
-                    "data": {"model": self._model},
-                },
+                json={"type": event_type, "data": data},
             )
-            if resp.status_code < 400:
-                self._posted_model = self._model
-            else:
-                _logger.warning("hermes usage tracker POST failed: status=%s", resp.status_code)
         except httpx.HTTPError:
-            _logger.debug("hermes usage tracker POST failed", exc_info=True)
+            _logger.debug("hermes usage tracker %s POST failed", event_type, exc_info=True)
+            return False
+        if resp.status_code < 400:
+            return True
+        _logger.warning(
+            "hermes usage tracker %s POST failed: status=%s", event_type, resp.status_code
+        )
+        return resp.status_code < 500 and resp.status_code not in _RETRYABLE_CLIENT_ERRORS
 
 
 def _hermes_home() -> Path:
@@ -343,7 +556,10 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
 
 
 def clear_hermes_bridge_state(bridge_dir: Path) -> None:
-    """Remove the persisted forward cursor so a re-created terminal starts clean."""
+    """Remove the persisted forward cursor so a re-created terminal starts clean.
+
+    ``_USAGE_FILE`` is kept: usage totals span every terminal of the session.
+    """
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
 
@@ -1361,7 +1577,7 @@ async def forward_hermes_store_to_session(
                                     exc_info=True,
                                 )
                         # Post model/usage data after mirroring messages.
-                        await usage_tracker.flush()
+                        await usage_tracker.flush(db, hermes_session_id)
                         # Re-assert ``running`` for a turn still in flight that did
                         # not open this batch. Hermes leaves the tmux pane quiet
                         # during a silent tool (e.g. ``sleep``), so the runner's
