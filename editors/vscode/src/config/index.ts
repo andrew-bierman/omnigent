@@ -74,12 +74,19 @@ export interface DiscoverySummary {
   health?: HealthOutcome;
 }
 
+export type UnresolvedReason = "no-manual-no-local" | "local-unhealthy" | "remote-unsupported";
+
 export type TargetResolution =
-  | { status: "resolved"; target: ServerTarget }
   | {
-      status: "needs-prompt";
-      reason: "no-manual-no-local" | "local-unhealthy" | "remote-unsupported";
-    };
+      status: "resolved";
+      target: ServerTarget;
+      /**
+       * Nothing answered at a manual URL. It is still used, because the frame may
+       * reach a server the extension host cannot (e.g. a remote workspace).
+       */
+      unreachable?: boolean;
+    }
+  | { status: "needs-prompt"; reason: UnresolvedReason };
 
 /**
  * Resolve a server target purely from settings + a discovery summary.

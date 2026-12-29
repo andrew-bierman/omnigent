@@ -1,25 +1,24 @@
 /**
- * "Omnigent: Open" command.
+ * "Omnigent: Open" and "Omnigent: Reload" commands.
  *
  * The Omnigent UI renders only in the editor-beside `WebviewPanel`, owned by the
- * shared `EditorPanelController`. `omnigent.open` simply ensures that panel is
- * open and revealed; the controller owns the singleton and the resolved local
- * server target.
+ * shared `EditorPanelController`. `omnigent.open` ensures that panel is open,
+ * revealed and pointed at the current server; `omnigent.reload` also reloads the
+ * page. The controller owns the singleton and finds the server.
  */
 import * as vscode from "vscode";
 import type { EditorPanelController } from "../panel/EditorPanelController";
 
 export const OPEN_PANEL_COMMAND = "omnigent.open";
+export const RELOAD_PANEL_COMMAND = "omnigent.reload";
 
-/** Register the `omnigent.open` command. Returns the disposable command. */
-export function registerOpenPanel(
+/** Register the panel commands; they are disposed with the extension context. */
+export function registerPanelCommands(
   context: vscode.ExtensionContext,
   controller: EditorPanelController,
-): vscode.Disposable {
-  const cmd = vscode.commands.registerCommand(OPEN_PANEL_COMMAND, () => {
-    controller.ensure();
-  });
-
-  context.subscriptions.push(cmd);
-  return cmd;
+): void {
+  context.subscriptions.push(
+    vscode.commands.registerCommand(OPEN_PANEL_COMMAND, () => controller.ensure()),
+    vscode.commands.registerCommand(RELOAD_PANEL_COMMAND, () => controller.reload()),
+  );
 }

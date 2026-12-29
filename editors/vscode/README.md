@@ -13,9 +13,16 @@ scope for now.
 
 ## How it works
 
-- On activation the extension discovers a locally running server via
+- Each time you open the pane, the extension looks for a locally running server via
   `~/.omnigent/local_server.pid` and a `/health` probe (or uses `omnigent.serverUrl`
   when set to a localhost URL).
+- If there is no server to show, the pane says why: none is running, it is not healthy,
+  or `omnigent.serverUrl` is not a localhost URL. Until it has a server, an
+  open pane checks for one every few seconds, so you can run `omnigent server` afterwards
+  and it connects on its own.
+- Changing `omnigent.serverUrl` updates an open pane right away. If the server restarted
+  on another port, run **Omnigent: Open** again. Neither reloads the page when the server
+  URL is unchanged; **Omnigent: Reload** (`omnigent.reload`) always does.
 - The Omnigent activity-bar view offers an **Open Omnigent** button. The
   **Omnigent: Open** command (`omnigent.open`) — also on the editor title bar and in the
   command palette — opens an editor-beside pane that frames the running server.
@@ -54,7 +61,7 @@ Install the resulting `.vsix` via the Extensions view → "Install from VSIX…"
 ```
 src/
 ├── extension.ts        # activate()/deactivate() — wires discovery + panel + command + view
-├── commands/openPanel.ts  # the omnigent.open command
+├── commands/openPanel.ts  # the omnigent.open and omnigent.reload commands
 ├── panel/              # EditorPanelController, host.ts (render), iframeHtml.ts, csp.ts
 ├── config/             # settings + localhost server-target resolution
 └── discovery/          # local-server discovery (pidfile / health / liveness)
