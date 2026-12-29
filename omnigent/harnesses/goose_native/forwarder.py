@@ -59,6 +59,7 @@ import httpx
 
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native._native_post_delivery import post_external_session_status
+from omnigent.util.http_retry import wait_out_rate_limits
 
 _logger = logging.getLogger(__name__)
 
@@ -817,10 +818,14 @@ class _UsageMirror:
         if self._settled.get(event_type) == data or time.monotonic() < self._retry_at:
             return
         try:
-            response = await self._client.post(
-                f"/v1/sessions/{self._session_id}/events",
-                json={"type": event_type, "data": data},
-                timeout=_USAGE_POST_TIMEOUT_S,
+            # A rate limit is waited out only briefly: this shares the transcript loop.
+            response = await wait_out_rate_limits(
+                lambda: self._client.post(
+                    f"/v1/sessions/{self._session_id}/events",
+                    json={"type": event_type, "data": data},
+                    timeout=_USAGE_POST_TIMEOUT_S,
+                ),
+                budget_s=_USAGE_RETRY_DELAY_S,
             )
         except httpx.HTTPError as exc:
             _logger.warning("goose forwarder %s POST failed: %r", event_type, exc)
